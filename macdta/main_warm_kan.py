@@ -97,8 +97,7 @@ parser.add_argument('--residual_gate_scale', type=float, default=0.1,
 parser.add_argument('--teacher_pred_file', type=str, default=None,
                     help='Path to .npy file of pre-computed frozen-teacher predictions '
                          'for ALL dataset samples, indexed by global dataset index. '
-                         'Generate with: python gen_teacher_preds.py --split all '
-                         '--output teacher_preds_all.npy. NaN entries are automatically '
+                         'NaN entries are automatically '
                          'skipped in the KD loss. Used for knowledge distillation.')
 parser.add_argument('--kd_lambda', type=float, default=0.3,
                     help='Weight for teacher-distillation loss term (default 0.3). '
@@ -155,6 +154,7 @@ parser.add_argument('--max_train_batches', type=int, default=-1,
                          '(useful for support-set adaptation runs).')
 
 args = parser.parse_args()
+print('MAC_DTA_ARCHITECTURE=MAC-DTA', flush=True)
 args.use_cliff_loss = not args.no_cliff_loss
 args.use_local_branch = not args.no_local_branch
 args.seq_mut_inject = not args.no_seq_mut_inject
@@ -167,7 +167,6 @@ elif torch.cuda.is_available():
 else:
     raise RuntimeError('CUDA is not available but --cuda_device >= 0 was given.')
 
-# The legacy helper module used a hard-coded cuda:0 device in `predicting`.
 # Keep its global device synchronized with the CLI-selected training device so
 # CPU runs and nonzero CUDA devices evaluate on the same device as training.
 base_utils.device = device
@@ -197,23 +196,9 @@ class DTADatasetLocal(DTADataset):
         super().__init__(*args, **kwargs)
 
     def __getitem__(self, idx):
+        from macdta_multisite import add_local_mask
         data, drug_graph, target_graph = super().__getitem__(idx)
-
-        num_nodes = target_graph.x.size(0)
-        info = self.mutation_info.get(data.target)
-        if info and info['is_mutant'] and info['in_window']:
-            mut_idx = info['mutated_idx']
-            local_mask = build_local_mask(
-                target_graph.edge_index, mut_idx, num_nodes, self._k_hops
-            )
-        else:
-            local_mask = torch.zeros(num_nodes, dtype=torch.bool)
-        target_graph.local_mask = local_mask
-
-        # sample_idx is already set in DTADataset.__getitem__ (base class),
-        # so it is available regardless of whether DTADatasetLocal or DTADataset
-        # is in use.  No override needed here.
-
+        add_local_mask(target_graph, self._k_hops, build_local_mask)
         return data, drug_graph, target_graph
 
 
@@ -718,10 +703,8 @@ class PMHGT(nn.Module):
         # 3. fc2 zero-init (MutCondGating): already applied in mut_local.py.
         if self.use_local_branch:
             if hasattr(stu_p, 'local_mask'):
-                local_emb = self.mut_local(
-                    x_prot, stu_p.edge_index, stu_p.local_mask,
-                    stu_p.batch, batchsize
-                )
+                from macdta_multisite import pool_centers_mean
+                local_emb = pool_centers_mean(self.mut_local, x_prot, stu_p, batchsize, build_local_mask)
                 # Determine which graphs in this batch actually have a mutant
                 # k-hop neighbourhood (local_mask has at least one True node).
                 graph_has_local = torch.zeros(batchsize, dtype=torch.bool,
@@ -837,7 +820,7 @@ def smiles_to_graph(smile):
 # Data loading — paths resolved relative to DATA_ROOT
 #############################################################################
 
-fixed_csv = os.path.join(DATA_ROOT, f'{dataset_name}_processed_fixed.csv')
+fixed_csv = os.path.join(DATA_ROOT, 'observations.csv')
 raw_csv = os.path.join(DATA_ROOT, f'{dataset_name}_processed.csv')
 if args.csv_path:
     csv_path = args.csv_path
@@ -922,7 +905,8 @@ for sm in smiles:
         content = content[:seq_len - 2]
 
     X = [drug_vocab.sos_index] + content + [drug_vocab.eos_index]
-    smiles_len[sm] = len(content)
+    # Keep SOS and every SMILES token in the mask, excluding EOS and padding.
+    smiles_len[sm] = len(X) - 1
     if seq_len > len(X):
         padding = [drug_vocab.pad_index] * (seq_len - len(X))
         X.extend(padding)
@@ -937,7 +921,8 @@ for sm in smiles:
         smiles_idx[sm] = tem
 
 target_emb = {}
-target_len = {}
+from protein_token_alignment import ProteinLengths
+target_len = ProteinLengths()
 for k in target_seq:
     seq = target_seq[k]
     content = []
@@ -957,11 +942,12 @@ for k in target_seq:
         content = content[:tar_len - 2]
 
     X = [target_vocab.sos_index] + content + [target_vocab.eos_index]
-    target_len[seq] = len(content)
+
     if tar_len > len(X):
         padding = [target_vocab.pad_index] * (tar_len - len(X))
         X.extend(padding)
     target_emb[seq] = torch.tensor(X)
+    target_len.register(seq, target_emb[seq], target_vocab)
 
 print("Building dataset...")
 protein_graph_dir = os.path.join(DATA_ROOT, f'graphs_{dataset_name}')
@@ -1045,422 +1031,421 @@ if args.use_local_branch:
 else:
     print(f"Total parameters: {param_total:,}  (kan_head: {param_kan:,})")
 
-optimizer = torch.optim.Adam(
-    [p for p in model.parameters() if p.requires_grad],
-    lr=LR
-)
-schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, NUM_EPOCHS, eta_min=1e-5, last_epoch=-1)
-
-# ── checkpoint resume ──────────────────────────────────────────
-start_epoch = 0
-best_mse = 1000
-best_epoch = -1
-val2 = float('inf')
-no_improve_count = 0
-
-resume_path = args.resume
-if resume_path is None:
-    resume_path = model_file_name if os.path.exists(model_file_name) else None
-
-if resume_path and os.path.exists(resume_path):
-    state_path = resume_path.replace('.pt', '_state.pt')
-    model.load_state_dict(torch.load(resume_path, map_location=device, weights_only=False))
-    if os.path.exists(state_path):
-        state = torch.load(state_path, map_location='cpu', weights_only=False)
-        start_epoch = state['epoch']
-        best_mse = state['best_mse']
-        best_epoch = state['best_epoch']
-        val2 = state.get('best_test_mse', float('inf'))
-        no_improve_count = state.get('no_improve_count', 0)
-        try:
-            optimizer.load_state_dict(state['optimizer'])
-        except ValueError as e:
-            print(f"WARNING: optimizer state not loaded due to param-group mismatch "
-                  f"(likely from trainable_modules change): {e}")
-        schedule.load_state_dict(state['scheduler'])
-        print(f"Resumed from epoch {start_epoch}, best_val_mse={best_mse:.4f}")
-    else:
-        print(f"Loaded model weights from {resume_path} (no optimizer state found)")
-else:
-    print("Starting from scratch")
-
-# ── data split ──────────────────────────────────────────────────
-dataset_df = dataset.data
-train_indices = dataset_df[dataset_df['split'] == 'train'].index.tolist()
-val_indices = dataset_df[dataset_df['split'] == 'val'].index.tolist()
-test_indices = dataset_df[dataset_df['split'] == 'test'].index.tolist()
-train_dataset = torch.utils.data.Subset(dataset, train_indices)
-val_dataset = torch.utils.data.Subset(dataset, val_indices)
-test_dataset = torch.utils.data.Subset(dataset, test_indices)
-eval_workers = max(0, args.num_workers // 2)
-train_loader = DataLoader(
-    train_dataset,
-    batch_size=batch_size,
-    shuffle=True,
-    num_workers=args.num_workers,
-    persistent_workers=args.num_workers > 0,
-)
-val_loader = DataLoader(
-    val_dataset,
-    batch_size=batch_size,
-    shuffle=False,
-    num_workers=eval_workers,
-    persistent_workers=eval_workers > 0,
-)
-test_loader = DataLoader(
-    test_dataset,
-    batch_size=batch_size,
-    shuffle=False,
-    num_workers=eval_workers,
-    persistent_workers=eval_workers > 0,
-)
-print(f"Split: train={len(train_dataset)}, val={len(val_dataset)}, test={len(test_dataset)}")
-
-# ── teacher distillation: load pre-computed soft labels ──────────────────────
-# teacher_preds_tensor[global_idx] = frozen-teacher prediction for dataset[global_idx].
-# NaN entries = teacher could not process that sample (missing graph etc.).
-# Generate with: python gen_teacher_preds.py --output teacher_preds_all.npy
-# (default split='all' so all global indices are covered)
-teacher_preds_tensor = None
-# is_cliff_sample_tensor[global_idx] = True if that sample appears in any cliff pair.
-# Indexed by global dataset index so KD masking works correctly in the training loop.
-is_cliff_sample_tensor = None
-
-if args.teacher_pred_file and os.path.exists(args.teacher_pred_file):
-    teacher_preds_np = np.load(args.teacher_pred_file)
-    # Sanity check: the .npy must cover every row of dataset_df by global index.
-    # A length mismatch means the file was generated from a different dataset split
-    # or an older version of the CSV, which would silently mis-index all KD targets.
-    assert len(teacher_preds_np) == len(dataset_df), (
-        f"[KD] teacher_preds length ({len(teacher_preds_np)}) != "
-        f"dataset length ({len(dataset_df)}).  "
-        f"Regenerate with: python gen_teacher_preds.py --output <file> "
-        f"(default split='all' covers all global indices)."
+if __name__ == "__main__":
+    optimizer = torch.optim.Adam(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=LR
     )
-    teacher_preds_tensor = torch.tensor(teacher_preds_np, dtype=torch.float32)
-    n_valid_preds = int((~np.isnan(teacher_preds_np)).sum())
-    print(f"Teacher predictions loaded from {args.teacher_pred_file}: "
-          f"total={len(teacher_preds_tensor)}, valid(non-NaN)={n_valid_preds}, "
-          f"kd_lambda={args.kd_lambda}")
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, NUM_EPOCHS, eta_min=1e-5, last_epoch=-1)
 
-    if args.kd_noncliff_only and os.path.exists(train_pair_csv):
-        # Build a boolean tensor indexed by global dataset index.
-        # Correct approach: look up each (smiles, target_key) pair in the dataset
-        # DataFrame and mark those global indices as cliff samples.
-        cliff_df = pd.read_csv(train_pair_csv)
-        is_cliff_np = np.zeros(len(dataset_df), dtype=bool)
+    # ── checkpoint resume ──────────────────────────────────────────
+    start_epoch = 0
+    best_mse = 1000
+    best_epoch = -1
+    val2 = float('inf')
+    no_improve_count = 0
 
-        # Collect all (compound_iso_smiles, target_key) tuples that appear in
-        # any cliff pair (both wt and mut sides).
-        cliff_pairs_set = set()
-        pair_col_specs = [
-            ('drug_smiles', 'wt_target_key'),
-            ('drug_smiles', 'mut_target_key'),
-            ('smiles_wt', 'target_wt'),
-            ('smiles_mut', 'target_mut'),
-        ]
-        for col_sm, col_tgt in pair_col_specs:
-            if col_sm in cliff_df.columns and col_tgt in cliff_df.columns:
-                for sm, tgt in zip(cliff_df[col_sm], cliff_df[col_tgt]):
-                    cliff_pairs_set.add((sm, tgt))
+    resume_path = args.resume
+    if resume_path is None:
+        resume_path = model_file_name if os.path.exists(model_file_name) else None
 
-        # Mark matching rows in dataset_df as cliff samples.
-        for row_idx, row in dataset_df.iterrows():
-            key = (row.get('compound_iso_smiles', ''), row.get('target_key', ''))
-            if key in cliff_pairs_set:
-                is_cliff_np[row_idx] = True
-
-        is_cliff_sample_tensor = torch.tensor(is_cliff_np, dtype=torch.bool)
-        n_cliff = int(is_cliff_np.sum())
-        if n_cliff == 0:
-            print("WARNING: KD noncliff-only found 0 cliff samples in dataset_df; "
-                  "check cliff_pairs.csv column names / dataset alignment.")
-        else:
-            print(f"KD noncliff-only: {n_cliff} cliff samples will be excluded from KD loss "
-                  f"(out of {len(is_cliff_np)} total)")
-elif args.teacher_pred_file:
-    print(f"WARNING: teacher_pred_file '{args.teacher_pred_file}' not found, KD disabled.")
-
-# ── cliff pair iterator ─────────────────────────────────────────
-cliff_iter = None
-if args.use_cliff_loss:
-    cliff_pair_ds = CliffPairDataset(train_pair_csv, dataset, split='train')
-    if len(cliff_pair_ds) > 0:
-        cliff_iter = PairBatchIterator(
-            cliff_pair_ds,
-            batch_size=args.cliff_batch_size,
-            sampling=args.pair_sampling,
-            reweight_alpha=args.pair_reweight_alpha,
-            seed=args.seed,
-            gene_balance_ratio=args.gene_balance_ratio,
-            weight_cap=args.pair_weight_cap,
-            density_weighting=args.pair_density_weighting,
-            density_alpha=args.pair_density_alpha,
-            density_bins=args.pair_density_bins,
-        )
-        print(f"Cliff loss enabled: {len(cliff_pair_ds)} train pairs, "
-              f"lambda={args.cliff_lambda}, margin={args.cliff_margin}, "
-              f"warmup={args.cliff_warmup_epochs} epochs, "
-              f"pair_sampling={args.pair_sampling}, "
-              f"gene_balance_ratio={args.gene_balance_ratio}, "
-              f"pair_reweight_alpha={args.pair_reweight_alpha}, "
-              f"pair_weight_cap={args.pair_weight_cap}, "
-              f"pair_density_weighting={args.pair_density_weighting}, "
-              f"pair_density_alpha={args.pair_density_alpha}, "
-              f"pair_density_bins={args.pair_density_bins}")
-    else:
-        print("WARNING: No cliff pairs for training, cliff loss disabled")
-
-# ── delta head pair iterator (reuses CliffPairDataset) ─────────
-delta_pair_iter = None
-if args.use_delta_head:
-    _delta_pair_ds = CliffPairDataset(train_pair_csv, dataset, split='train')
-    if len(_delta_pair_ds) > 0:
-        delta_pair_iter = PairBatchIterator(
-            _delta_pair_ds,
-            batch_size=args.cliff_batch_size,
-            sampling=args.pair_sampling,
-            reweight_alpha=args.pair_reweight_alpha,
-            seed=args.seed + 17,
-            gene_balance_ratio=args.gene_balance_ratio,
-            weight_cap=args.pair_weight_cap,
-            density_weighting=args.pair_density_weighting,
-            density_alpha=args.pair_density_alpha,
-            density_bins=args.pair_density_bins,
-        )
-        print(f"DeltaHead enabled: {len(_delta_pair_ds)} train pairs, "
-              f"delta_lambda={args.delta_lambda}, warmup={args.cliff_warmup_epochs} epochs, "
-              f"pair_sampling={args.pair_sampling}, "
-              f"gene_balance_ratio={args.gene_balance_ratio}, "
-              f"pair_reweight_alpha={args.pair_reweight_alpha}, "
-              f"pair_weight_cap={args.pair_weight_cap}, "
-              f"pair_density_weighting={args.pair_density_weighting}, "
-              f"pair_density_alpha={args.pair_density_alpha}, "
-              f"pair_density_bins={args.pair_density_bins}")
-    else:
-        print("WARNING: No cliff pairs found, DeltaHead disabled")
-
-
-def train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter=None,
-                    delta_pair_iter=None):
-    model.train()
-    loss_fn = torch.nn.MSELoss()
-    kd_loss_fn = torch.nn.MSELoss()
-    total_mse_loss = 0
-    total_kd_loss = 0
-    total_kd_valid_samples = 0   # number of samples that actually enter KD loss
-    total_cliff_loss = 0
-    total_delta_loss = 0
-    delta_call_count = 0
-
-    use_cliff = (cliff_iter is not None and epoch >= args.cliff_warmup_epochs)
-    if use_cliff and args.cliff_rampup_epochs > 0:
-        ramp_progress = min(1.0, (epoch - args.cliff_warmup_epochs) / args.cliff_rampup_epochs)
-        cur_lambda = args.cliff_lambda * ramp_progress
-    else:
-        cur_lambda = args.cliff_lambda if use_cliff else 0.0
-
-    use_kd = (teacher_preds_tensor is not None and args.kd_lambda > 0)
-    use_delta = (delta_pair_iter is not None and args.use_delta_head
-                 and epoch >= args.cliff_warmup_epochs)
-
-    cliff_call_count = 0
-    total_mutant_samples = 0
-    total_samples = 0
-
-    used_batches = 0
-    for batch_idx, data in enumerate(tqdm(train_loader, desc=f"Epoch {epoch}")):
-        if args.max_train_batches > 0 and batch_idx >= args.max_train_batches:
-            break
-        used_batches += 1
-        data = [d.to(device) for d in data]
-        data_batch, stru_d, stru_p = data
-        optimizer.zero_grad()
-
-        output, _ = model(data_batch, stru_d, stru_p)
-        mse_loss = loss_fn(output.float(), data_batch.y.float().to(device))
-        total_mse_loss += mse_loss.item()
-
-        loss = mse_loss
-
-        # ── track mutant sample ratio (diagnostic) ───────────────────────────
-        # Counts how many samples in this batch actually have a mutant local
-        # neighbourhood (local_mask has ≥1 True node).  Printed once per epoch
-        # to confirm the mutation pathway is active for the expected fraction.
-        if hasattr(stru_p, 'local_mask') and stru_p.local_mask.any():
-            bsz = len(data_batch.sm)
-            mutant_graph_ids = stru_p.batch[stru_p.local_mask].unique()
-            total_mutant_samples += len(mutant_graph_ids)
-        total_samples += len(data_batch.sm)
-
-        # ── Knowledge Distillation loss ───────────────────────────────────────
-        # teacher_preds_tensor is indexed by global dataset index (sample_idx).
-        # Two guards before computing KD loss:
-        #   1. NaN mask  – teacher_preds entries are NaN for samples the teacher
-        #      could not process (missing graph).  Passing NaN to MSELoss gives
-        #      NaN gradients and silently corrupts training.
-        #   2. noncliff mask (optional) – when --kd_noncliff_only is set, cliff
-        #      samples are allowed to deviate from teacher (teacher fails there
-        #      anyway).  Mask is indexed by global dataset index, NOT by string
-        #      ID sets, to avoid false positives from shared SMILES / target keys.
-        if use_kd and hasattr(data_batch, 'sample_idx'):
-            batch_indices = data_batch.sample_idx.view(-1).long().cpu()
-            teacher_targets = teacher_preds_tensor[batch_indices.cpu()].to(device)
-
-            # Guard 1: NaN mask
-            valid_mask = ~torch.isnan(teacher_targets)
-
-            # Guard 2: noncliff mask (applied only when flag is set and tensor exists)
-            if args.kd_noncliff_only and is_cliff_sample_tensor is not None:
-                noncliff_mask = ~is_cliff_sample_tensor[batch_indices.cpu()].to(device)
-                valid_mask = valid_mask & noncliff_mask
-
-            if valid_mask.any():
-                kd_loss = F.mse_loss(
-                    output[valid_mask].float(),
-                    teacher_targets[valid_mask].float()
-                )
-                loss = loss + args.kd_lambda * kd_loss
-                total_kd_loss += kd_loss.item()
-                total_kd_valid_samples += int(valid_mask.sum().item())
-
-        # ── Cliff ranking loss ────────────────────────────────────────────────
-        if use_cliff and (batch_idx % args.cliff_freq == 0):
-            cliff_batch = cliff_iter.get_batch()
-            rank_loss = weighted_cliff_ranking_loss(
-                model, cliff_batch, device, margin=args.cliff_margin
-            )
-            loss = loss + cur_lambda * rank_loss
-            total_cliff_loss += rank_loss.item()
-            cliff_call_count += 1
-
-        # ── DeltaHead loss ────────────────────────────────────────────────────
-        # Sample a (WT, Mut) cliff pair batch, run forward_pair(), compute
-        # MSE between predicted Δ and true Δ (= y_mut - y_wt from labels).
-        if use_delta and (batch_idx % args.cliff_freq == 0):
-            pair_batch = delta_pair_iter.get_batch()
+    if resume_path and os.path.exists(resume_path):
+        state_path = resume_path.replace('.pt', '_state.pt')
+        model.load_state_dict(torch.load(resume_path, map_location=device, weights_only=False))
+        if os.path.exists(state_path):
+            state = torch.load(state_path, map_location='cpu', weights_only=False)
+            start_epoch = state['epoch']
+            best_mse = state['best_mse']
+            best_epoch = state['best_epoch']
+            val2 = state.get('best_test_mse', float('inf'))
+            no_improve_count = state.get('no_improve_count', 0)
             try:
-                # pair_batch: [data_wt, drug_wt, prot_wt,
-                #              data_mut, drug_mut, prot_mut, signs, pair_weights]
-                d_wt, dr_wt, pr_wt, d_mut, dr_mut, pr_mut, _signs, pair_weights = [
-                    x.to(device) for x in pair_batch
-                ]
-                true_delta = (d_mut.y - d_wt.y).float().to(device)
-                _, _, delta_pred = model.forward_pair(
-                    d_wt, dr_wt, pr_wt, d_mut, dr_mut, pr_mut
-                )
-                delta_loss = F.mse_loss(delta_pred.float(), true_delta, reduction='none')
-                delta_loss = (delta_loss.view(-1) * pair_weights.view(-1)).mean()
-                loss = loss + args.delta_lambda * delta_loss
-                total_delta_loss += delta_loss.item()
-                delta_call_count += 1
-            except Exception as e:
-                print(f"WARNING: DeltaHead batch skipped at epoch {epoch}, batch {batch_idx}: "
-                      f"{type(e).__name__}: {e}")
-
-        loss.backward()
-        optimizer.step()
-
-    n_batches = max(1, used_batches)
-    avg_mse   = total_mse_loss / n_batches
-    avg_kd    = total_kd_loss / n_batches if use_kd else 0
-    avg_cliff = total_cliff_loss / cliff_call_count if cliff_call_count > 0 else 0
-    avg_delta = total_delta_loss / delta_call_count if delta_call_count > 0 else 0
-    current_lr = optimizer.param_groups[0]['lr']
-    mutant_ratio = total_mutant_samples / total_samples if total_samples > 0 else 0
-    kd_coverage = total_kd_valid_samples / total_samples if (use_kd and total_samples > 0) else 0
-    print(f"  MSE loss: {avg_mse:.4f}  lr: {current_lr:.6f}"
-          f"  mutant_ratio={mutant_ratio:.3f} ({total_mutant_samples}/{total_samples})" +
-          (f"  KD loss: {avg_kd:.4f} (lambda={args.kd_lambda:.2f},"
-           f" kd_coverage={kd_coverage:.3f} [{total_kd_valid_samples}/{total_samples}])"
-           if use_kd else "") +
-          (f"  Cliff loss: {avg_cliff:.4f} (lambda={cur_lambda:.3f}, calls={cliff_call_count})" if use_cliff else "") +
-          (f"  Delta loss: {avg_delta:.4f} (lambda={args.delta_lambda:.2f}, calls={delta_call_count})" if use_delta else ""))
-
-
-# ── training loop ──────────────────────────────────────────────
-if args.eval_only:
-    print("eval_only mode: skipping training loop")
-for epoch in range(0 if args.eval_only else start_epoch, 0 if args.eval_only else NUM_EPOCHS):
-    train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter,
-                    delta_pair_iter=delta_pair_iter)
-
-    G, P = predicting(model, val_loader)
-    val1 = get_mse(G, P)
-
-    if val1 < best_mse:
-        best_mse = val1
-        best_epoch = epoch + 1
-        no_improve_count = 0
-        G_test, P_test = predicting(model, test_loader)
-        val2 = get_mse(G_test, P_test)
-        torch.save(model.state_dict(), model_file_name)
-        print(f'  MSE improved at epoch {best_epoch}; val_mse={best_mse:.4f}, test_mse={val2:.4f}')
+                optimizer.load_state_dict(state['optimizer'])
+            except ValueError as e:
+                print(f"WARNING: optimizer state not loaded due to param-group mismatch "
+                      f"(likely from trainable_modules change): {e}")
+            schedule.load_state_dict(state['scheduler'])
+            print(f"Resumed from epoch {start_epoch}, best_val_mse={best_mse:.4f}")
+        else:
+            print(f"Loaded model weights from {resume_path} (no optimizer state found)")
     else:
-        no_improve_count += 1
-        print(f'  val_mse={val1:.4f}, no improvement since epoch {best_epoch} '
-              f'({no_improve_count}/{args.patience if args.patience > 0 else "∞"}); '
-              f'best_val={best_mse:.4f}, best_test_mse={val2:.4f}')
+        print("Starting from scratch")
 
-    torch.save({
-        'epoch': epoch + 1,
-        'best_mse': best_mse,
-        'best_epoch': best_epoch,
-        'best_test_mse': val2,
-        'no_improve_count': no_improve_count,
-        'optimizer': optimizer.state_dict(),
-        'scheduler': schedule.state_dict(),
-    }, model_file_name.replace('.pt', '_state.pt'))
-
-    schedule.step()
-
-    if args.patience > 0 and no_improve_count >= args.patience:
-        print(f"\nEarly stopping triggered at epoch {epoch + 1} "
-              f"(no improvement for {args.patience} epochs)")
-        break
-
-# ── final evaluation ──────────────────────────────────────────
-print(f"\n{'='*60}")
-print(f"Training complete. Best epoch: {best_epoch}")
-print(f"Loading best model from {model_file_name}")
-if not os.path.exists(model_file_name):
-    raise FileNotFoundError(
-        f"Checkpoint not found: {model_file_name}. "
-        f"If using --eval_only, provide --resume <checkpoint.pt> "
-        f"or ensure the default checkpoint exists."
+    # ── data split ──────────────────────────────────────────────────
+    dataset_df = dataset.data
+    train_indices = dataset_df[dataset_df['split'] == 'train'].index.tolist()
+    val_indices = dataset_df[dataset_df['split'] == 'val'].index.tolist()
+    test_indices = dataset_df[dataset_df['split'] == 'test'].index.tolist()
+    train_dataset = torch.utils.data.Subset(dataset, train_indices)
+    val_dataset = torch.utils.data.Subset(dataset, val_indices)
+    test_dataset = torch.utils.data.Subset(dataset, test_indices)
+    eval_workers = max(0, args.num_workers // 2)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        persistent_workers=args.num_workers > 0,
     )
-model.load_state_dict(
-    torch.load(model_file_name, map_location=device, weights_only=False)
-)
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=eval_workers,
+        persistent_workers=eval_workers > 0,
+    )
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=eval_workers,
+        persistent_workers=eval_workers > 0,
+    )
+    print(f"Split: train={len(train_dataset)}, val={len(val_dataset)}, test={len(test_dataset)}")
 
-G_test, P_test = predicting(model, test_loader)
-cindex, rm2, mse, pearson, spearman = calculate_metrics_and_return(G_test, P_test, test_loader)
-print(f"CI: {cindex:.4f}, RM2: {rm2:.4f}, MSE: {mse:.4f}, Pearson: {pearson:.4f}, Spearman: {spearman:.4f}")
+    # ── teacher distillation: load pre-computed soft labels ──────────────────────
+    # teacher_preds_tensor[global_idx] = frozen-teacher prediction for dataset[global_idx].
+    # NaN entries = teacher could not process that sample (missing graph etc.).
+    # (default split='all' so all global indices are covered)
+    teacher_preds_tensor = None
+    # is_cliff_sample_tensor[global_idx] = True if that sample appears in any cliff pair.
+    # Indexed by global dataset index so KD masking works correctly in the training loop.
+    is_cliff_sample_tensor = None
 
-cliff_results = evaluate_cliff(G_test, P_test, dataset_df, eval_pair_csv, split='test')
+    if args.teacher_pred_file and os.path.exists(args.teacher_pred_file):
+        teacher_preds_np = np.load(args.teacher_pred_file)
+        # Sanity check: the .npy must cover every row of dataset_df by global index.
+        # A length mismatch means the file was generated from a different dataset split
+        # or an older version of the CSV, which would silently mis-index all KD targets.
+        assert len(teacher_preds_np) == len(dataset_df), (
+            f"[KD] teacher_preds length ({len(teacher_preds_np)}) != "
+            f"dataset length ({len(dataset_df)}).  "
+            f"Expected one teacher prediction per observation in row_id order."
+        )
+        teacher_preds_tensor = torch.tensor(teacher_preds_np, dtype=torch.float32)
+        n_valid_preds = int((~np.isnan(teacher_preds_np)).sum())
+        print(f"Teacher predictions loaded from {args.teacher_pred_file}: "
+              f"total={len(teacher_preds_tensor)}, valid(non-NaN)={n_valid_preds}, "
+              f"kd_lambda={args.kd_lambda}")
 
-if args.save_test_predictions:
-    test_meta = dataset_df.iloc[test_indices].copy().reset_index(drop=True)
-    pred_df = test_meta[['compound_iso_smiles', 'target_key', 'uniprot', 'split', 'affinity']].copy()
-    pred_df['prediction'] = P_test
-    pred_df['label'] = G_test
-    pred_df['seed'] = seed
-    pred_path = os.path.join(output_dir, f'{ckpt_name}_test_predictions.csv')
-    pred_df.to_csv(pred_path, index=False)
-    print(f"Test predictions saved to {pred_path}")
+        if args.kd_noncliff_only and os.path.exists(train_pair_csv):
+            # Build a boolean tensor indexed by global dataset index.
+            # Correct approach: look up each (smiles, target_key) pair in the dataset
+            # DataFrame and mark those global indices as cliff samples.
+            cliff_df = pd.read_csv(train_pair_csv)
+            is_cliff_np = np.zeros(len(dataset_df), dtype=bool)
 
-results_path = os.path.join(output_dir, f'{ckpt_name}_results.txt')
-with open(results_path, 'w') as f:
-    f.write(f"Experiment: {args.exp_name}\n")
-    f.write(f"Seed: {seed}\n")
-    f.write(f"Best epoch: {best_epoch}\n")
-    f.write(f"LocalBranch+Gating: {args.use_local_branch}, K-hops: {args.local_k_hops}\n")
-    f.write(f"DeltaHead: {args.use_delta_head}, delta_lambda: {args.delta_lambda}\n")
-    f.write(f"CI: {cindex:.4f}, RM2: {rm2:.4f}, MSE: {mse:.4f}, "
-            f"Pearson: {pearson:.4f}, Spearman: {spearman:.4f}\n")
-    if cliff_results:
-        for k, v in cliff_results.items():
-            f.write(f"{k}: {v}\n")
-    f.write(f"\nArgs: {vars(args)}\n")
-print(f"Results saved to {results_path}")
-print("KAN head experiment complete.")
+            # Collect all (compound_iso_smiles, target_key) tuples that appear in
+            # any cliff pair (both wt and mut sides).
+            cliff_pairs_set = set()
+            pair_col_specs = [
+                ('drug_smiles', 'wt_target_key'),
+                ('drug_smiles', 'mut_target_key'),
+                ('smiles_wt', 'target_wt'),
+                ('smiles_mut', 'target_mut'),
+            ]
+            for col_sm, col_tgt in pair_col_specs:
+                if col_sm in cliff_df.columns and col_tgt in cliff_df.columns:
+                    for sm, tgt in zip(cliff_df[col_sm], cliff_df[col_tgt]):
+                        cliff_pairs_set.add((sm, tgt))
+
+            # Mark matching rows in dataset_df as cliff samples.
+            for row_idx, row in dataset_df.iterrows():
+                key = (row.get('compound_iso_smiles', ''), row.get('target_key', ''))
+                if key in cliff_pairs_set:
+                    is_cliff_np[row_idx] = True
+
+            is_cliff_sample_tensor = torch.tensor(is_cliff_np, dtype=torch.bool)
+            n_cliff = int(is_cliff_np.sum())
+            if n_cliff == 0:
+                print("WARNING: KD noncliff-only found 0 cliff samples in dataset_df; "
+                      "check cliff_pairs.csv column names / dataset alignment.")
+            else:
+                print(f"KD noncliff-only: {n_cliff} cliff samples will be excluded from KD loss "
+                      f"(out of {len(is_cliff_np)} total)")
+    elif args.teacher_pred_file:
+        print(f"WARNING: teacher_pred_file '{args.teacher_pred_file}' not found, KD disabled.")
+
+    # ── cliff pair iterator ─────────────────────────────────────────
+    cliff_iter = None
+    if args.use_cliff_loss:
+        cliff_pair_ds = CliffPairDataset(train_pair_csv, dataset, split='train')
+        if len(cliff_pair_ds) > 0:
+            cliff_iter = PairBatchIterator(
+                cliff_pair_ds,
+                batch_size=args.cliff_batch_size,
+                sampling=args.pair_sampling,
+                reweight_alpha=args.pair_reweight_alpha,
+                seed=args.seed,
+                gene_balance_ratio=args.gene_balance_ratio,
+                weight_cap=args.pair_weight_cap,
+                density_weighting=args.pair_density_weighting,
+                density_alpha=args.pair_density_alpha,
+                density_bins=args.pair_density_bins,
+            )
+            print(f"Cliff loss enabled: {len(cliff_pair_ds)} train pairs, "
+                  f"lambda={args.cliff_lambda}, margin={args.cliff_margin}, "
+                  f"warmup={args.cliff_warmup_epochs} epochs, "
+                  f"pair_sampling={args.pair_sampling}, "
+                  f"gene_balance_ratio={args.gene_balance_ratio}, "
+                  f"pair_reweight_alpha={args.pair_reweight_alpha}, "
+                  f"pair_weight_cap={args.pair_weight_cap}, "
+                  f"pair_density_weighting={args.pair_density_weighting}, "
+                  f"pair_density_alpha={args.pair_density_alpha}, "
+                  f"pair_density_bins={args.pair_density_bins}")
+        else:
+            print("WARNING: No cliff pairs for training, cliff loss disabled")
+
+    # ── delta head pair iterator (reuses CliffPairDataset) ─────────
+    delta_pair_iter = None
+    if args.use_delta_head:
+        _delta_pair_ds = CliffPairDataset(train_pair_csv, dataset, split='train')
+        if len(_delta_pair_ds) > 0:
+            delta_pair_iter = PairBatchIterator(
+                _delta_pair_ds,
+                batch_size=args.cliff_batch_size,
+                sampling=args.pair_sampling,
+                reweight_alpha=args.pair_reweight_alpha,
+                seed=args.seed + 17,
+                gene_balance_ratio=args.gene_balance_ratio,
+                weight_cap=args.pair_weight_cap,
+                density_weighting=args.pair_density_weighting,
+                density_alpha=args.pair_density_alpha,
+                density_bins=args.pair_density_bins,
+            )
+            print(f"DeltaHead enabled: {len(_delta_pair_ds)} train pairs, "
+                  f"delta_lambda={args.delta_lambda}, warmup={args.cliff_warmup_epochs} epochs, "
+                  f"pair_sampling={args.pair_sampling}, "
+                  f"gene_balance_ratio={args.gene_balance_ratio}, "
+                  f"pair_reweight_alpha={args.pair_reweight_alpha}, "
+                  f"pair_weight_cap={args.pair_weight_cap}, "
+                  f"pair_density_weighting={args.pair_density_weighting}, "
+                  f"pair_density_alpha={args.pair_density_alpha}, "
+                  f"pair_density_bins={args.pair_density_bins}")
+        else:
+            print("WARNING: No cliff pairs found, DeltaHead disabled")
+
+
+    def train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter=None,
+                        delta_pair_iter=None):
+        model.train()
+        loss_fn = torch.nn.MSELoss()
+        kd_loss_fn = torch.nn.MSELoss()
+        total_mse_loss = 0
+        total_kd_loss = 0
+        total_kd_valid_samples = 0   # number of samples that actually enter KD loss
+        total_cliff_loss = 0
+        total_delta_loss = 0
+        delta_call_count = 0
+
+        use_cliff = (cliff_iter is not None and epoch >= args.cliff_warmup_epochs)
+        if use_cliff and args.cliff_rampup_epochs > 0:
+            ramp_progress = min(1.0, (epoch - args.cliff_warmup_epochs) / args.cliff_rampup_epochs)
+            cur_lambda = args.cliff_lambda * ramp_progress
+        else:
+            cur_lambda = args.cliff_lambda if use_cliff else 0.0
+
+        use_kd = (teacher_preds_tensor is not None and args.kd_lambda > 0)
+        use_delta = (delta_pair_iter is not None and args.use_delta_head
+                     and epoch >= args.cliff_warmup_epochs)
+
+        cliff_call_count = 0
+        total_mutant_samples = 0
+        total_samples = 0
+
+        used_batches = 0
+        for batch_idx, data in enumerate(tqdm(train_loader, desc=f"Epoch {epoch}")):
+            if args.max_train_batches > 0 and batch_idx >= args.max_train_batches:
+                break
+            used_batches += 1
+            data = [d.to(device) for d in data]
+            data_batch, stru_d, stru_p = data
+            optimizer.zero_grad()
+
+            output, _ = model(data_batch, stru_d, stru_p)
+            mse_loss = loss_fn(output.float(), data_batch.y.float().to(device))
+            total_mse_loss += mse_loss.item()
+
+            loss = mse_loss
+
+            # ── track mutant sample ratio (diagnostic) ───────────────────────────
+            # Counts how many samples in this batch actually have a mutant local
+            # neighbourhood (local_mask has ≥1 True node).  Printed once per epoch
+            # to confirm the mutation pathway is active for the expected fraction.
+            if hasattr(stru_p, 'local_mask') and stru_p.local_mask.any():
+                bsz = len(data_batch.sm)
+                mutant_graph_ids = stru_p.batch[stru_p.local_mask].unique()
+                total_mutant_samples += len(mutant_graph_ids)
+            total_samples += len(data_batch.sm)
+
+            # ── Knowledge Distillation loss ───────────────────────────────────────
+            # teacher_preds_tensor is indexed by global dataset index (sample_idx).
+            # Two guards before computing KD loss:
+            #   1. NaN mask  – teacher_preds entries are NaN for samples the teacher
+            #      could not process (missing graph).  Passing NaN to MSELoss gives
+            #      NaN gradients and silently corrupts training.
+            #   2. noncliff mask (optional) – when --kd_noncliff_only is set, cliff
+            #      samples are allowed to deviate from teacher (teacher fails there
+            #      anyway).  Mask is indexed by global dataset index, NOT by string
+            #      ID sets, to avoid false positives from shared SMILES / target keys.
+            if use_kd and hasattr(data_batch, 'sample_idx'):
+                batch_indices = data_batch.sample_idx.view(-1).long().cpu()
+                teacher_targets = teacher_preds_tensor[batch_indices.cpu()].to(device)
+
+                # Guard 1: NaN mask
+                valid_mask = ~torch.isnan(teacher_targets)
+
+                # Guard 2: noncliff mask (applied only when flag is set and tensor exists)
+                if args.kd_noncliff_only and is_cliff_sample_tensor is not None:
+                    noncliff_mask = ~is_cliff_sample_tensor[batch_indices.cpu()].to(device)
+                    valid_mask = valid_mask & noncliff_mask
+
+                if valid_mask.any():
+                    kd_loss = F.mse_loss(
+                        output[valid_mask].float(),
+                        teacher_targets[valid_mask].float()
+                    )
+                    loss = loss + args.kd_lambda * kd_loss
+                    total_kd_loss += kd_loss.item()
+                    total_kd_valid_samples += int(valid_mask.sum().item())
+
+            # ── Cliff ranking loss ────────────────────────────────────────────────
+            if use_cliff and (batch_idx % args.cliff_freq == 0):
+                cliff_batch = cliff_iter.get_batch()
+                rank_loss = weighted_cliff_ranking_loss(
+                    model, cliff_batch, device, margin=args.cliff_margin
+                )
+                loss = loss + cur_lambda * rank_loss
+                total_cliff_loss += rank_loss.item()
+                cliff_call_count += 1
+
+            # ── DeltaHead loss ────────────────────────────────────────────────────
+            # Sample a (WT, Mut) cliff pair batch, run forward_pair(), compute
+            # MSE between predicted Δ and true Δ (= y_mut - y_wt from labels).
+            if use_delta and (batch_idx % args.cliff_freq == 0):
+                pair_batch = delta_pair_iter.get_batch()
+                try:
+                    # pair_batch: [data_wt, drug_wt, prot_wt,
+                    #              data_mut, drug_mut, prot_mut, signs, pair_weights]
+                    d_wt, dr_wt, pr_wt, d_mut, dr_mut, pr_mut, _signs, pair_weights = [
+                        x.to(device) for x in pair_batch
+                    ]
+                    true_delta = (d_mut.y - d_wt.y).float().to(device)
+                    _, _, delta_pred = model.forward_pair(
+                        d_wt, dr_wt, pr_wt, d_mut, dr_mut, pr_mut
+                    )
+                    delta_loss = F.mse_loss(delta_pred.float(), true_delta, reduction='none')
+                    delta_loss = (delta_loss.view(-1) * pair_weights.view(-1)).mean()
+                    loss = loss + args.delta_lambda * delta_loss
+                    total_delta_loss += delta_loss.item()
+                    delta_call_count += 1
+                except Exception as e:
+                    print(f"WARNING: DeltaHead batch skipped at epoch {epoch}, batch {batch_idx}: "
+                          f"{type(e).__name__}: {e}")
+
+            loss.backward()
+            optimizer.step()
+
+        n_batches = max(1, used_batches)
+        avg_mse   = total_mse_loss / n_batches
+        avg_kd    = total_kd_loss / n_batches if use_kd else 0
+        avg_cliff = total_cliff_loss / cliff_call_count if cliff_call_count > 0 else 0
+        avg_delta = total_delta_loss / delta_call_count if delta_call_count > 0 else 0
+        current_lr = optimizer.param_groups[0]['lr']
+        mutant_ratio = total_mutant_samples / total_samples if total_samples > 0 else 0
+        kd_coverage = total_kd_valid_samples / total_samples if (use_kd and total_samples > 0) else 0
+        print(f"  MSE loss: {avg_mse:.4f}  lr: {current_lr:.6f}"
+              f"  mutant_ratio={mutant_ratio:.3f} ({total_mutant_samples}/{total_samples})" +
+              (f"  KD loss: {avg_kd:.4f} (lambda={args.kd_lambda:.2f},"
+               f" kd_coverage={kd_coverage:.3f} [{total_kd_valid_samples}/{total_samples}])"
+               if use_kd else "") +
+              (f"  Cliff loss: {avg_cliff:.4f} (lambda={cur_lambda:.3f}, calls={cliff_call_count})" if use_cliff else "") +
+              (f"  Delta loss: {avg_delta:.4f} (lambda={args.delta_lambda:.2f}, calls={delta_call_count})" if use_delta else ""))
+
+
+    # ── training loop ──────────────────────────────────────────────
+    if args.eval_only:
+        print("eval_only mode: skipping training loop")
+    for epoch in range(0 if args.eval_only else start_epoch, 0 if args.eval_only else NUM_EPOCHS):
+        train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter,
+                        delta_pair_iter=delta_pair_iter)
+
+        G, P = predicting(model, val_loader)
+        val1 = get_mse(G, P)
+
+        if val1 < best_mse:
+            best_mse = val1
+            best_epoch = epoch + 1
+            no_improve_count = 0
+            G_test, P_test = predicting(model, test_loader)
+            val2 = get_mse(G_test, P_test)
+            torch.save(model.state_dict(), model_file_name)
+            print(f'  MSE improved at epoch {best_epoch}; val_mse={best_mse:.4f}, test_mse={val2:.4f}')
+        else:
+            no_improve_count += 1
+            print(f'  val_mse={val1:.4f}, no improvement since epoch {best_epoch} '
+                  f'({no_improve_count}/{args.patience if args.patience > 0 else "∞"}); '
+                  f'best_val={best_mse:.4f}, best_test_mse={val2:.4f}')
+
+        torch.save({
+            'epoch': epoch + 1,
+            'best_mse': best_mse,
+            'best_epoch': best_epoch,
+            'best_test_mse': val2,
+            'no_improve_count': no_improve_count,
+            'optimizer': optimizer.state_dict(),
+            'scheduler': schedule.state_dict(),
+        }, model_file_name.replace('.pt', '_state.pt'))
+
+        schedule.step()
+
+        if args.patience > 0 and no_improve_count >= args.patience:
+            print(f"\nEarly stopping triggered at epoch {epoch + 1} "
+                  f"(no improvement for {args.patience} epochs)")
+            break
+
+    # ── final evaluation ──────────────────────────────────────────
+    print(f"\n{'='*60}")
+    print(f"Training complete. Best epoch: {best_epoch}")
+    print(f"Loading best model from {model_file_name}")
+    if not os.path.exists(model_file_name):
+        raise FileNotFoundError(
+            f"Checkpoint not found: {model_file_name}. "
+            f"If using --eval_only, provide --resume <checkpoint.pt> "
+            f"or ensure the default checkpoint exists."
+        )
+    model.load_state_dict(
+        torch.load(model_file_name, map_location=device, weights_only=False)
+    )
+
+    G_test, P_test = predicting(model, test_loader)
+    cindex, rm2, mse, pearson, spearman = calculate_metrics_and_return(G_test, P_test, test_loader)
+    print(f"CI: {cindex:.4f}, RM2: {rm2:.4f}, MSE: {mse:.4f}, Pearson: {pearson:.4f}, Spearman: {spearman:.4f}")
+
+    cliff_results = evaluate_cliff(G_test, P_test, dataset_df, eval_pair_csv, split='test')
+
+    if args.save_test_predictions:
+        test_meta = dataset_df.iloc[test_indices].copy().reset_index(drop=True)
+        pred_df = test_meta[['compound_iso_smiles', 'target_key', 'uniprot', 'split', 'affinity']].copy()
+        pred_df['prediction'] = P_test
+        pred_df['label'] = G_test
+        pred_df['seed'] = seed
+        pred_path = os.path.join(output_dir, f'{ckpt_name}_test_predictions.csv')
+        pred_df.to_csv(pred_path, index=False)
+        print(f"Test predictions saved to {pred_path}")
+
+    results_path = os.path.join(output_dir, f'{ckpt_name}_results.txt')
+    with open(results_path, 'w') as f:
+        f.write(f"Experiment: {args.exp_name}\n")
+        f.write(f"Seed: {seed}\n")
+        f.write(f"Best epoch: {best_epoch}\n")
+        f.write(f"LocalBranch+Gating: {args.use_local_branch}, K-hops: {args.local_k_hops}\n")
+        f.write(f"DeltaHead: {args.use_delta_head}, delta_lambda: {args.delta_lambda}\n")
+        f.write(f"CI: {cindex:.4f}, RM2: {rm2:.4f}, MSE: {mse:.4f}, "
+                f"Pearson: {pearson:.4f}, Spearman: {spearman:.4f}\n")
+        if cliff_results:
+            for k, v in cliff_results.items():
+                f.write(f"{k}: {v}\n")
+        f.write(f"\nArgs: {vars(args)}\n")
+    print(f"Results saved to {results_path}")
+    print("KAN head experiment complete.")

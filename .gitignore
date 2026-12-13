@@ -9,3 +9,5 @@ outputs/*
 !outputs/.gitkeep
 *.log
 *.tmp
+data/davis/processed/
+curation/rebuilt/

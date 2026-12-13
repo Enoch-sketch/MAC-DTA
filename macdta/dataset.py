@@ -1,5 +1,5 @@
 """
-Dataset classes for PMHGT-DTA-CLIFF
+MAC-DTA datasets
 """
 from torch_geometric.data import InMemoryDataset
 from torch_geometric.data import Data as DATA
@@ -11,6 +11,7 @@ import os
 from torch_geometric.data import DataLoader
 
 import re
+import json
 from smiles2graph import smile2graph4drugood
 
 AA_TO_IDX = {aa: i for i, aa in enumerate('ACDEFGHIKLMNPQRSTVWYX')}
@@ -27,31 +28,18 @@ def load_mutation_info(csv_path='./mutation_info.csv'):
         info[row['target_key']] = {
             'is_mutant': bool(row['is_mutant']),
             'mutated_idx': int(row['mutated_idx']),
+            'mutated_indices': json.loads(row['mutated_indices']),
             'in_window': bool(row['in_window']),
         }
     return info
 
 
 def build_seq_mutation_flag(target_key, seq_len, mutation_info):
-    """为序列路径构建突变标记张量 [seq_len], 突变位点=1"""
-    flag = torch.zeros(seq_len, dtype=torch.long)
-    info = mutation_info.get(target_key)
-    if info and info['is_mutant'] and info['in_window']:
-        idx = info['mutated_idx']
-        if 0 <= idx < seq_len:
-            flag[idx] = 1
-    return flag
+    return mutation_flags(mutation_info.get(target_key), seq_len)
 
 
 def build_mutation_flag(target_key, num_nodes, mutation_info):
-    """为蛋白质图节点构建突变标记张量 (0=normal, 1=mutated)"""
-    flag = torch.zeros(num_nodes, dtype=torch.long)
-    info = mutation_info.get(target_key)
-    if info and info['is_mutant'] and info['in_window']:
-        idx = info['mutated_idx']
-        if 0 <= idx < num_nodes:
-            flag[idx] = 1
-    return flag
+    return mutation_flags(mutation_info.get(target_key), num_nodes)
 
 
 def build_native_x_from_sequence(sequence, num_nodes):
@@ -203,6 +191,7 @@ class DTADataset(InMemoryDataset):
             self.drug_graph_dict = {}
 
         self.mutation_info = load_mutation_info(mutation_info_path)
+        reconcile_audited_multisites(df, self.mutation_info)
 
         self.smiles_emb = smiles_emb
         self.target_emb = target_emb
@@ -298,13 +287,11 @@ class DTADataset(InMemoryDataset):
 
         num_nodes = target_graph.x.size(0)
         # 用当前样本真正使用的序列对齐图节点残基身份。
-        # 这一步不重建图拓扑，只修复 node identity / native_x 语义。
         target_graph.native_x = build_native_x_from_sequence(seq, num_nodes)
         mut_flag = build_mutation_flag(target, num_nodes, self.mutation_info)
         target_graph.mut_flag = mut_flag
         seq_fixed = bool(da.get('seq_fixed', False))
         target_graph.seq_fixed_graph = torch.tensor([1 if seq_fixed else 0], dtype=torch.float32)
-        # 旧图上的 ESM 节点特征很可能仍来自旧序列；对修复过序列的样本打标，
         # 供模型侧进行保守降权，而不是直接删除。
         target_graph.esm_stale_graph = torch.tensor([1 if seq_fixed else 0], dtype=torch.float32)
 
@@ -313,15 +300,11 @@ class DTADataset(InMemoryDataset):
         smiles_lengths = self.smiles_len.get(sm, 1)
         protein_lengths = self.target_len.get(seq, 1)
 
-        # mut_flag_seq 必须 pad 到与 protein token 序列相同的固定长度 tar_len
-        # 否则 PyG Batch 拼接后无法 view(batchsize, -1)
-        tar_len = len(protein)  # protein 已经是 tar_len 长度的 tensor
-        raw_mut_flag = build_seq_mutation_flag(target, len(seq), self.mutation_info)
-        if len(raw_mut_flag) < tar_len:
-            pad = torch.zeros(tar_len - len(raw_mut_flag), dtype=torch.long)
-            mut_flag_seq = torch.cat([raw_mut_flag, pad])
-        else:
-            mut_flag_seq = raw_mut_flag[:tar_len]
+        residue_flags = build_seq_mutation_flag(target, len(seq), self.mutation_info)
+        mut_flag_seq = aligned_mutation_flags(
+            protein, protein_lengths, residue_flags, seq, self.target_len, target,
+            getattr(self, 'residue_token_map', None),
+        )
 
         Data = DATA(y=torch.FloatTensor([label]),
                     sm=sm,
@@ -418,3 +401,8 @@ class SimpleDTADataset(torch.utils.data.Dataset):
         )
         
         return data, drug_graph, target_graph
+
+
+from protein_token_alignment import aligned_mutation_flags
+
+from macdta_multisite import mutation_flags, mutation_sites, reconcile_audited_multisites

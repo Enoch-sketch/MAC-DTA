@@ -244,10 +244,12 @@ class GraphMultisetTransformer(torch.nn.Module):
         x = self.lin1(x)
         batch_x, mask = to_dense_batch(x, batch)
         mask = (~mask).unsqueeze(1).to(dtype=x.dtype) * -1e9
+        graph_node_mask = mask
 
         for i, (name, pool) in enumerate(zip(self.pool_sequences, self.pools)):
             graph = (x, edge_index, batch) if name == 'GMPool_G' else None
-            batch_x = pool(batch_x, graph, mask)
+            key_mask = graph_node_mask if graph is not None else mask
+            batch_x = pool(batch_x, graph, key_mask)
             mask = None
 
         return self.lin2(batch_x.squeeze(1))

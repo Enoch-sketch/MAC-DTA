@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single public entry point for MAC-DTA checks, training, testing, and ablations."""
+"""Single public entry point for MAC-DTA checks, training, and testing."""
 
 from __future__ import annotations
 
@@ -25,30 +25,6 @@ def load_json(path: Path) -> dict[str, Any]:
         return json.load(handle)
 
 
-def merge_config(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    merged["arguments"] = dict(base.get("arguments", {}))
-    merged["arguments"].update(overlay.get("arguments", {}))
-    merged["flags"] = list(base.get("flags", [])) + list(overlay.get("flags", []))
-    for key, value in overlay.items():
-        if key not in {"arguments", "flags"}:
-            merged[key] = value
-    return merged
-
-
-def load_experiment(name: str) -> dict[str, Any]:
-    base = load_json(MAIN_CONFIG)
-    if name == "mac_dta":
-        return base
-    overlay_path = ROOT / "configs" / "ablations" / f"{name}.json"
-    if not overlay_path.exists():
-        available = ", ".join(
-            ["mac_dta"] + sorted(path.stem for path in overlay_path.parent.glob("*.json"))
-        )
-        raise FileNotFoundError(f"Unknown experiment '{name}'. Available: {available}")
-    return merge_config(base, load_json(overlay_path))
-
-
 def count_csv(path: Path, split_column: str) -> tuple[int, Counter[str]]:
     counts: Counter[str] = Counter()
     with path.open("r", encoding="utf-8", newline="") as handle:
@@ -68,10 +44,10 @@ def verify_repository(verbose: bool = True) -> list[str]:
         "macdta/mut_local.py",
         "macdta/cliff_loss.py",
         "macdta/cliff_eval.py",
-        "data/davis/davis_processed_fixed.csv",
+        "data/davis/observations.csv",
         "data/davis/mutation_info.csv",
         "data/davis/cliff_pairs.csv",
-        "data/davis/augmented_pairs_near_wtmut.csv",
+        "data/davis/ranking_pairs.csv",
         "data/davis/unimol_compounds_davis_512.pt",
         "data/davis/teacher_predictions.npy",
         "data/davis/Vocab/smiles_vocab.pkl",
@@ -81,10 +57,10 @@ def verify_repository(verbose: bool = True) -> list[str]:
 
     graph_dir = ROOT / "data" / "davis" / "graphs_davis"
     graph_count = len(list(graph_dir.glob("*.pt"))) if graph_dir.is_dir() else 0
-    if graph_count != 374:
-        errors.append(f"expected 374 protein graph files, found {graph_count}")
+    if graph_count != 379:
+        errors.append(f"expected 379 protein graph files, found {graph_count}")
 
-    dataset_path = ROOT / "data" / "davis" / "davis_processed_fixed.csv"
+    dataset_path = ROOT / "data" / "davis" / "observations.csv"
     if dataset_path.exists():
         rows, splits = count_csv(dataset_path, "split")
         expected = Counter({"train": 24077, "val": 2985, "test": 2994})
@@ -94,14 +70,14 @@ def verify_repository(verbose: bool = True) -> list[str]:
     cliff_path = ROOT / "data" / "davis" / "cliff_pairs.csv"
     if cliff_path.exists():
         rows, splits = count_csv(cliff_path, "pair_split")
-        expected = Counter({"train": 384, "val": 65, "test": 56})
-        if rows != 505 or splits != expected:
+        expected = Counter({"test": 46})
+        if rows != 46 or splits != expected:
             errors.append(f"unexpected cliff-pair counts: rows={rows}, splits={dict(splits)}")
 
-    augmented_path = ROOT / "data" / "davis" / "augmented_pairs_near_wtmut.csv"
+    augmented_path = ROOT / "data" / "davis" / "ranking_pairs.csv"
     if augmented_path.exists():
         rows, splits = count_csv(augmented_path, "pair_split")
-        if rows != 838 or splits.get("train") != 648:
+        if rows != 647 or splits != Counter({"train": 647}):
             errors.append(
                 f"unexpected augmented-pair counts: rows={rows}, splits={dict(splits)}"
             )
@@ -110,8 +86,8 @@ def verify_repository(verbose: bool = True) -> list[str]:
         status = "OK" if not errors else "FAILED"
         print(f"[repository check] {status}")
         print("  Davis rows: 30,056 (train 24,077 / val 2,985 / test 2,994)")
-        print("  Evaluation cliff pairs: 505 (train 384 / val 65 / test 56)")
-        print("  Pairwise training relations: 648")
+        print("  Evaluation cliff pairs: 46 test pairs")
+        print("  Pairwise training relations: 647")
         print(f"  Protein graphs: {graph_count}")
         for error in errors:
             print(f"  ERROR: {error}")
@@ -234,21 +210,20 @@ def run_command(command: list[str], dry_run: bool) -> int:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="One-command MAC-DTA repository check, training, test, and ablation runner."
+        description="Check, train, or test MAC-DTA."
     )
     parser.add_argument(
         "--mode",
-        choices=["check", "train", "test", "ablation"],
+        choices=["check", "train", "test"],
         default="train",
     )
-    parser.add_argument("--experiment", default="mac_dta")
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--device", default="auto", help="auto, cpu, or a visible device index")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--num-workers", type=int)
+    parser.add_argument("--num-workers", type=int, default=None if sys.platform.startswith("linux") else 0)
     parser.add_argument("--max-train-batches", type=int)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--show-environment", action="store_true")
@@ -257,23 +232,18 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    errors = verify_repository(verbose=True)
     if args.show_environment:
         print_environment()
     if args.mode == "check":
-        return 1 if errors else 0
-    if errors:
-        print("Training/test stopped because the repository check failed.", file=sys.stderr)
-        return 1
+        return 1 if verify_repository(verbose=True) else 0
 
-    config = load_experiment(args.experiment)
+    config = load_json(MAIN_CONFIG)
     device = select_device(args.device)
-    mode = "train" if args.mode == "ablation" else args.mode
     command = build_command(
         config=config,
-        experiment=args.experiment,
+        experiment="mac_dta",
         seed=args.seed,
-        mode=mode,
+        mode=args.mode,
         device=device,
         checkpoint=args.checkpoint,
         output_dir=args.output_dir,

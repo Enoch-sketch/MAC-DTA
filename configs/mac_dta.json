@@ -4,7 +4,7 @@
   "seed": 123,
   "arguments": {
     "dataset": "davis",
-    "csv_path": "data/davis/davis_processed_fixed.csv",
+    "csv_path": "data/davis/observations.csv",
     "lr": 0.0001,
     "epochs": 180,
     "batch_size": 128,
@@ -21,7 +21,7 @@
     "teacher_pred_file": "data/davis/teacher_predictions.npy",
     "kd_lambda": 1.0,
     "kd_noncliff_only": true,
-    "train_pair_csv": "data/davis/augmented_pairs_near_wtmut.csv",
+    "train_pair_csv": "data/davis/ranking_pairs.csv",
     "eval_pair_csv": "data/davis/cliff_pairs.csv",
     "pair_sampling": "uniform",
     "save_test_predictions": true
