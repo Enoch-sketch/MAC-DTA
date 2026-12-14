@@ -184,8 +184,6 @@ def build_command(
         command.extend(
             [
                 "--eval_only",
-                "--resume",
-                str(checkpoint),
                 "--output_dir",
                 str(checkpoint.parent),
                 "--ckpt_base_name",

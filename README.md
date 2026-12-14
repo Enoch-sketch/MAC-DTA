@@ -1,6 +1,6 @@
 # Predicting Mutation-Mediated Drug-Target Affinity Changes: A Multimodal AI Framework for Drug Prioritization
 
-**MAC-DTA v1.0** predicts how target mutations affect drug binding. The model combines molecular and protein sequences and graphs with information about each mutation site and its neighboring residues. It learns from paired wild-type and mutant measurements on the Davis benchmark. The FLT3 and ABL1 case studies illustrate how the same mutation can affect different inhibitors.
+**MAC-DTA v1.0** is a multimodal deep learning framework for predicting drug–target binding affinities and mutation-mediated affinity changes. It integrates drug and protein sequence and graph representations with explicit mutation-site information, local residue-contact environments, and paired wild-type–mutant affinity learning. Evaluations on the mutation-audited Davis benchmark and retrospective case studies of FLT3 and ABL1 demonstrate its potential for mutation-specific drug prioritization.
 
 ![MAC-DTA framework](figure1.jpg)
 

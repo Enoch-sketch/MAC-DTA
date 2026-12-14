@@ -1,6 +1,4 @@
-"""
-SMILES to Graph conversion utilities for PMHGT-DTA
-"""
+"""Convert SMILES to molecular graphs."""
 import numpy as np
 import torch
 from rdkit import Chem
@@ -79,10 +77,10 @@ def get_bond_features(bond):
 def smile2graph4drugood(smiles):
     """
     Convert SMILES string to graph representation
-    
+
     Args:
         smiles: SMILES string
-        
+
     Returns:
         c_size: number of atoms
         edge_index: edge indices as numpy array
@@ -90,9 +88,9 @@ def smile2graph4drugood(smiles):
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None, None
-    
+
     c_size = mol.GetNumAtoms()
-    
+
     # Get edges
     edges = []
     for bond in mol.GetBonds():
@@ -100,31 +98,31 @@ def smile2graph4drugood(smiles):
         j = bond.GetEndAtomIdx()
         edges.append([i, j])
         edges.append([j, i])  # Add reverse edge for undirected graph
-    
+
     if len(edges) == 0:
         # Single atom molecule
         edge_index = np.array([[0], [0]])
     else:
         edge_index = np.array(edges).T
-    
+
     return c_size, edge_index
 
 
 def smiles_to_graph_data(smiles, include_features=True):
     """
     Convert SMILES to PyTorch Geometric Data object
-    
+
     Args:
         smiles: SMILES string
         include_features: whether to include atom/bond features
-        
+
     Returns:
         Data object with node features, edge index, and edge features
     """
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None
-    
+
     # Get atom features
     if include_features:
         atom_features = []
@@ -133,42 +131,42 @@ def smiles_to_graph_data(smiles, include_features=True):
         x = torch.tensor(atom_features, dtype=torch.float)
     else:
         x = torch.ones((mol.GetNumAtoms(), 1), dtype=torch.float)
-    
+
     # Get edges and edge features
     edge_index = []
     edge_attr = []
-    
+
     for bond in mol.GetBonds():
         i = bond.GetBeginAtomIdx()
         j = bond.GetEndAtomIdx()
-        
+
         edge_features = get_bond_features(bond)
-        
+
         # Add both directions
         edge_index.append([i, j])
         edge_index.append([j, i])
         edge_attr.append(edge_features)
         edge_attr.append(edge_features)
-    
+
     if len(edge_index) == 0:
         edge_index = torch.zeros((2, 0), dtype=torch.long)
         edge_attr = torch.zeros((0, 6), dtype=torch.float)
     else:
         edge_index = torch.tensor(edge_index, dtype=torch.long).T
         edge_attr = torch.tensor(edge_attr, dtype=torch.float)
-    
+
     data = Data(x=x, edge_index=edge_index, edge_attr=edge_attr)
-    
+
     return data
 
 
 def batch_smiles_to_graphs(smiles_list):
     """
     Convert a batch of SMILES to graph data objects
-    
+
     Args:
         smiles_list: list of SMILES strings
-        
+
     Returns:
         dict mapping SMILES to Data objects
     """
@@ -178,17 +176,3 @@ def batch_smiles_to_graphs(smiles_list):
         if data is not None:
             graph_dict[smiles] = data
     return graph_dict
-
-
-if __name__ == "__main__":
-    # Test the functions
-    test_smiles = "CCO"
-    c_size, edge_index = smile2graph4drugood(test_smiles)
-    print(f"Molecule size: {c_size}")
-    print(f"Edge index shape: {edge_index.shape}")
-    
-    data = smiles_to_graph_data(test_smiles)
-    print(f"Node features shape: {data.x.shape}")
-    print(f"Edge index shape: {data.edge_index.shape}")
-    print(f"Edge features shape: {data.edge_attr.shape}")
-

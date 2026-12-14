@@ -1,9 +1,4 @@
-"""
-Cliff-specific evaluation metrics:
-- cliff_rmse: 悬崖样本上的 RMSE
-- cliff_hit_rate: 模型预测排序方向是否正确的比例
-- cliff_delta_correlation: corr(pred_wt - pred_mut, label_wt - label_mut)
-"""
+"""Evaluate cliff endpoint errors and the direction of affinity changes."""
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -11,15 +6,7 @@ from math import sqrt
 
 
 def evaluate_cliff(all_labels, all_preds, dataset_df, cliff_csv_path, split='test'):
-    """
-    计算 cliff 专项指标
-    Args:
-        all_labels: 全量标签 (numpy array, 按 dataset 顺序)
-        all_preds: 全量预测 (numpy array, 按 dataset 顺序)
-        dataset_df: 数据集 DataFrame (含 split 列)
-        cliff_csv_path: cliff_pairs.csv 路径
-        split: 评估哪个 split 的悬崖对
-    """
+    """Map observation IDs to prediction positions within the requested split."""
     cliff_df = pd.read_csv(cliff_csv_path)
     pairs = cliff_df[cliff_df['pair_split'] == split]
 

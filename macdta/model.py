@@ -1,30 +1,13 @@
-import numpy as np
-import rdkit
-import rdkit.Chem as Chem
-import networkx as nx
-from build_vocab import WordVocab
-import pandas as pd
-
-import os
+"""Sequence attention, graph encoders and multimodal fusion layers."""
+import torch
 import torch.nn as nn
-
-from utils import *
-
-from torch_geometric.loader import DataLoader
-from torch_geometric.data import Batch
 from torch.nn.parameter import Parameter
 import torch.nn.functional as F
 from torch_geometric.nn import GINConv, global_add_pool
-from torch_geometric.nn import global_mean_pool as gap, global_max_pool as gmp
+from torch_geometric.nn import global_max_pool as gmp
 from torch.nn import Sequential, Linear, ReLU
-from torch_geometric.nn import GCNConv, GINConv
+from torch_geometric.nn import GCNConv
 from pool import GraphMultisetTransformer
-from guided_cross_attention_model import GuidedCrossAttention
-
-
-#############################
-
-
 class SpatialGroupEnhance_for_1D(nn.Module):
     def __init__(self, groups=32):
         super(SpatialGroupEnhance_for_1D, self).__init__()
@@ -109,8 +92,8 @@ class GINConvNet(torch.nn.Module):
         self.out = nn.Linear(256, self.n_output)  # n_output = 1 for regression task
 
     def forward(self, data):
+        device = next(self.parameters()).device
         x, edge_index, batch = data.x.to(device), data.edge_index.to(device), data.batch.to(device)
-        # target = data.target
         x = F.relu(self.conv1(x, edge_index))  # (B,seq_len,hidden_dim)
         x = self.bn1(x)
         x = F.relu(self.conv2(x, edge_index))  # (B,seq_len,hidden_dim)
@@ -122,17 +105,6 @@ class GINConvNet(torch.nn.Module):
         x = F.relu(self.conv5(x, edge_index))  # (B,seq_len,hidden_dim)
         x = self.bn5(x)
         out = global_add_pool(x, batch)  # (B,hidden_dim)
-        # x = F.relu(self.fc1_xd(x)) # (B,hidden_dim)
-        # x = F.dropout(x, p=0.2, training=self.training) # (B,hidden_dim)
-        # # concat
-        # xc = x
-        # xc = self.fc1(xc)
-        # xc = self.relu(xc)
-        # xc = self.dropout(xc)
-        # xc = self.fc2(xc)
-        # xc = self.relu(xc)
-        # xc = self.dropout(xc)
-        # out = self.out(xc)
         return out
 
 
@@ -173,7 +145,6 @@ class GraphCNN_P(nn.Module):
         self.gin = nn.ModuleList(self.gin_layers)
 
     def forward(self, x, data, pertubed=False):
-        # x = data.x
         # Compute graph convolutional part
         x = self.drop1(x)
         for idx, gin_layer in enumerate(self.gin):
@@ -234,7 +205,6 @@ class GraphCNN_D(nn.Module):
         self.gin = nn.ModuleList(self.gin_layers)
 
     def forward(self, x, data, pertubed=False):
-        # x = data.x
         # Compute graph convolutional part
         x = self.drop1(x)
         for idx, gin_layer in enumerate(self.gin):
@@ -256,8 +226,6 @@ class GraphCNN_D(nn.Module):
         n_level_feat = x
 
         return n_level_feat, g_level_feat
-
-
 
 
 class CAN_Layer(nn.Module):
@@ -318,129 +286,15 @@ class CAN_Layer(nn.Module):
         value_drug = self.apply_heads(self.value_d(drug_grouped), self.num_heads_d, self.head_size_d)
 
         # Compute attention scores
-        # logits_pp = torch.einsum('blhd, bkhd->blkh', query_prot, key_prot)
         logits_pd = torch.einsum('blhd, bkhd->blkh', query_prot, key_drug)
         logits_dp = torch.einsum('blhd, bkhd->blkh', query_drug, key_prot)
-        # logits_dd = torch.einsum('blhd, bkhd->blkh', query_drug, key_drug)
 
-        # alpha_pp = self.alpha_logits(logits_pp, mask_prot_grouped, mask_prot_grouped)
         alpha_pd = self.alpha_logits(logits_pd, mask_prot_grouped, mask_drug_grouped)
         alpha_dp = self.alpha_logits(logits_dp, mask_drug_grouped, mask_prot_grouped)
-        # alpha_dd = self.alpha_logits(logits_dd, mask_drug_grouped, mask_drug_grouped)
 
         prot = torch.einsum('blkh, bkhd->blhd', alpha_pd, value_drug).flatten(-2)
         drug = torch.einsum('blkh, bkhd->blhd', alpha_dp, value_prot).flatten(-2)
         return prot, drug, mask_prot_grouped, mask_drug_grouped, alpha_pd, alpha_dp
-
-        prot_embedding = (torch.einsum('blkh, bkhd->blhd', alpha_pp, value_prot).flatten(-2) +
-                          torch.einsum('blkh, bkhd->blhd', alpha_pd, value_drug).flatten(-2)) / 2
-        drug_embedding = (torch.einsum('blkh, bkhd->blhd', alpha_dp, value_prot).flatten(-2) +
-                          torch.einsum('blkh, bkhd->blhd', alpha_dd, value_drug).flatten(-2)) / 2
-
-        # Continue as usual with the aggregation mode
-        if self.agg_mode == "cls":
-            prot_embed = prot_embedding[:, 0]  # query : [batch_size, hidden]
-            drug_embed = drug_embedding[:, 0]  # query : [batch_size, hidden]
-        elif self.agg_mode == "mean_all_tok":
-            prot_embed = prot_embedding.mean(1)  # query : [batch_size, hidden]
-            drug_embed = drug_embedding.mean(1)  # query : [batch_size, hidden]
-        elif self.agg_mode == "mean":
-            prot_embed = (prot_embedding * mask_prot_grouped.unsqueeze(-1)).sum(1) / mask_prot_grouped.sum(
-                -1).unsqueeze(-1)
-            drug_embed = (drug_embedding * mask_drug_grouped.unsqueeze(-1)).sum(1) / mask_drug_grouped.sum(
-                -1).unsqueeze(-1)
-        else:
-            raise NotImplementedError()
-
-        query_embed = torch.cat([prot_embed, drug_embed], dim=1)
-        return query_embed
-
-
-class CrossLayer(nn.Module):
-    def __init__(self, hidden_dim, num_heads_d, num_heads_p, group_size_d, group_size_p, agg_mode):
-        super(CrossLayer, self).__init__()
-        self.agg_mode = agg_mode
-        self.group_size_d = group_size_d  # Control Fusion Scale for drug
-        self.group_size_p = group_size_p  # Control Fusion Scale for protein
-        self.hidden_dim = hidden_dim
-        self.num_heads_d = num_heads_d
-        self.num_heads_p = num_heads_p
-        self.head_size_d = hidden_dim // num_heads_d
-        self.head_size_p = hidden_dim // num_heads_p
-
-        self.query_p = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.key_p = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.value_p = nn.Linear(hidden_dim, hidden_dim, bias=False)
-
-        self.query_d = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.key_d = nn.Linear(hidden_dim, hidden_dim, bias=False)
-        self.value_d = nn.Linear(hidden_dim, hidden_dim, bias=False)
-
-    def alpha_logits(self, logits, mask_row, mask_col, inf=1e6):
-        N, L1, L2, H = logits.shape
-        mask_row = mask_row.view(N, L1, 1).repeat(1, 1, H)
-        mask_col = mask_col.view(N, L2, 1).repeat(1, 1, H)
-        mask_pair = torch.einsum('blh, bkh->blkh', mask_row, mask_col)
-
-        logits = torch.where(mask_pair, logits, logits - inf)
-        alpha = torch.softmax(logits, dim=2)
-        mask_row = mask_row.view(N, L1, 1, H).repeat(1, 1, L2, 1)
-        alpha = torch.where(mask_row, alpha, torch.zeros_like(alpha))
-        return alpha
-
-    def apply_heads(self, x, n_heads, n_ch):
-        s = list(x.size())[:-1] + [n_heads, n_ch]
-        return x.view(*s)
-
-    def group_embeddings(self, x, mask, group_size):
-        N, L, D = x.shape
-        groups = L // group_size
-        x_grouped = x.view(N, groups, group_size, D).mean(dim=2)
-        mask_grouped = mask.view(N, groups, group_size).any(dim=2)
-        return x_grouped, mask_grouped
-
-    def forward(self, protein, drug, mask_prot, mask_drug):
-        # Group embeddings before applying multi-head attention
-        protein_grouped, mask_prot_grouped = self.group_embeddings(protein, mask_prot, self.group_size_p)
-        drug_grouped, mask_drug_grouped = self.group_embeddings(drug, mask_drug, self.group_size_d)
-
-        # Compute queries, keys, values for both protein and drug after grouping
-        query_prot = self.apply_heads(self.query_p(protein_grouped), self.num_heads_p, self.head_size_p)
-        key_prot = self.apply_heads(self.key_p(protein_grouped), self.num_heads_p, self.head_size_p)
-        value_prot = self.apply_heads(self.value_p(protein_grouped), self.num_heads_p, self.head_size_p)
-
-        query_drug = self.apply_heads(self.query_d(drug_grouped), self.num_heads_d, self.head_size_d)
-        key_drug = self.apply_heads(self.key_d(drug_grouped), self.num_heads_d, self.head_size_d)
-        value_drug = self.apply_heads(self.value_d(drug_grouped), self.num_heads_d, self.head_size_d)
-
-        # Compute attention scores
-        logits_pd = torch.einsum('blhd, bkhd->blkh', query_prot, key_drug)
-        logits_dp = torch.einsum('blhd, bkhd->blkh', query_drug, key_prot)
-
-        alpha_pd = self.alpha_logits(logits_pd, mask_prot_grouped, mask_drug_grouped)
-        alpha_dp = self.alpha_logits(logits_dp, mask_drug_grouped, mask_prot_grouped)
-
-        prot_embedding = torch.einsum('blkh, bkhd->blhd', alpha_pd, value_drug).flatten(-2)
-        drug_embedding = torch.einsum('blkh, bkhd->blhd', alpha_dp, value_prot).flatten(-2)
-
-        # Continue as usual with the aggregation mode
-        if self.agg_mode == "cls":
-            prot_embed = prot_embedding[:, 0]  # query : [batch_size, hidden]
-            drug_embed = drug_embedding[:, 0]  # query : [batch_size, hidden]
-        elif self.agg_mode == "mean_all_tok":
-            prot_embed = prot_embedding.mean(1)  # query : [batch_size, hidden]
-            drug_embed = drug_embedding.mean(1)  # query : [batch_size, hidden]
-        elif self.agg_mode == "mean":
-            prot_embed = (prot_embedding * mask_prot_grouped.unsqueeze(-1)).sum(1) / mask_prot_grouped.sum(
-                -1).unsqueeze(-1)
-            drug_embed = (drug_embedding * mask_drug_grouped.unsqueeze(-1)).sum(1) / mask_drug_grouped.sum(
-                -1).unsqueeze(-1)
-        else:
-            raise NotImplementedError()
-
-        query_embed = torch.cat([prot_embed, drug_embed], dim=1)
-        return query_embed
-
 
 class FeedForwardLayer(nn.Module):
     def __init__(self, d_in, d_h):

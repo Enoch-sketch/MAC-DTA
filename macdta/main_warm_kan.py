@@ -5,20 +5,19 @@ a mutation-centred local graph branch, pairwise ranking supervision, KD Guard,
 and a KAN prediction head. Data paths are resolved from the repository root so
 the public package does not depend on machine-specific absolute paths.
 """
-import sys, os, math
+import sys
+import os
+import math
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
 DATA_ROOT = os.path.abspath(
     os.environ.get('MAC_DTA_DATA_ROOT', os.path.join(REPO_ROOT, 'data', 'davis'))
 )
-sys.path.insert(0, DATA_ROOT)
+sys.path.insert(0, SCRIPT_DIR)
 
 import numpy as np
 import pandas as pd
-import rdkit
-import rdkit.Chem as Chem
-import networkx as nx
 import torch
 torch.cuda.empty_cache()
 
@@ -26,23 +25,22 @@ from tqdm import tqdm
 from torch_geometric.loader import DataLoader
 from build_vocab import WordVocab
 import utils as base_utils
-from utils import *
+from utils import calculate_metrics_and_return, get_mse, predicting, seed_torch
 
 from dataset import DTADataset
-from model import *
-from torch import nn as nn
+from model import (CAN_Layer, FeedForwardLayer, GINConvNet, GraphCNN_D, GraphCNN_P,
+                   LinkAttention, SpatialGroupEnhance_for_1D)
+from guided_cross_attention_model import GuidedCrossAttention
+from torch import nn
 import torch.nn.functional as F
-from utils import seed_torch
-from torch_geometric.utils import to_dense_batch
+from protein_token_alignment import ProteinLengths
 from argparse import ArgumentParser
-from cliff_loss import CliffPairDataset, CliffPairIterator, cliff_ranking_loss
+from cliff_loss import CliffPairDataset
 from cliff_eval import evaluate_cliff
 
-# Local imports (from this directory)
-sys.path.insert(0, SCRIPT_DIR)
-from mut_local import MutLocalBranch, MutCondGating, build_local_mask, DeltaHead, MutLocalDeltaBranch
 
-#############################################################################
+from mut_local import MutLocalBranch, MutCondGating, build_local_mask
+
 
 parser = ArgumentParser(description="MAC-DTA training and evaluation")
 parser.add_argument('--lr', type=float, default=1e-4)
@@ -68,7 +66,6 @@ parser.add_argument('--cliff_rampup_epochs', type=int, default=20,
                     help='Epochs to linearly ramp up cliff_lambda after warmup (0=instant full lambda)')
 parser.add_argument('--cliff_freq', type=int, default=10)
 parser.add_argument('--patience', type=int, default=30)
-parser.add_argument('--resume', type=str, default=None)
 parser.add_argument('--eval_only', action='store_true', default=False)
 parser.add_argument('--save_test_predictions', action='store_true', default=False,
                     help='Save per-sample test predictions to CSV for downstream analysis')
@@ -78,22 +75,13 @@ parser.add_argument('--no_local_branch', action='store_true', default=False,
 parser.add_argument('--local_k_hops', type=int, default=2,
                     help='Neighborhood radius for local branch BFS (default 2)')
 parser.add_argument('--no_seq_mut_inject', action='store_true', default=False,
-                    help='Disable mutation flag injection into sequence branch (ablation: '
-                         'keep only graph-branch mutation signal, reduces dual-path disruption)')
+                    help='Disable sequence mutation indicators.')
 parser.add_argument('--no_graph_mut_inject', action='store_true', default=False,
-                    help='Disable direct mutation flag injection into graph node features '
-                         '(x_mut = 0). Combined with --no_local_branch and '
-                         '--no_seq_mut_inject this gives the cleanest PMHGT-equivalent '
-                         'baseline for ablation (C-group experiments).')
-parser.add_argument('--use_delta_head', action='store_true', default=False,
-                         help='Enable DeltaHead: predicts Δaffinity on cliff pairs; '
-                              'adds delta regression loss on top of main MSE.')
-parser.add_argument('--delta_lambda', type=float, default=0.5,
-                         help='Weight for the delta-head loss term.')
+                    help='Disable graph mutation indicators.')
 parser.add_argument('--residual_gate_scale', type=float, default=0.1,
                     help='Scale factor for residual mutation corrections (default 0.1, '
                          'set higher to allow larger mutation-induced adjustments)')
-# ── teacher distillation ──────────────────────────────────────────────────────
+# teacher distillation
 parser.add_argument('--teacher_pred_file', type=str, default=None,
                     help='Path to .npy file of pre-computed frozen-teacher predictions '
                          'for ALL dataset samples, indexed by global dataset index. '
@@ -103,8 +91,7 @@ parser.add_argument('--kd_lambda', type=float, default=0.3,
                     help='Weight for teacher-distillation loss term (default 0.3). '
                          'Only active when --teacher_pred_file is set.')
 parser.add_argument('--kd_noncliff_only', action='store_true', default=False,
-                    help='Apply KD loss only on non-cliff samples (those not appearing in '
-                         'cliff_pairs.csv). Cliff samples are allowed to deviate from teacher.')
+                    help='Exclude training pair endpoints from distillation.')
 parser.add_argument('--train_pair_csv', type=str, default=None,
                     help='Optional pair-supervision CSV for training. '
                          'Defaults to DATA_ROOT/cliff_pairs.csv. Can point to an augmented '
@@ -121,7 +108,7 @@ parser.add_argument('--gene_balance_ratio', type=float, default=0.5,
                     help='Only used when pair_sampling=hybrid. Probability of drawing '
                          'a pair from gene-balanced sampling instead of uniform sampling.')
 parser.add_argument('--pair_reweight_alpha', type=float, default=0.0,
-                    help='Inverse-frequency reweighting strength for cliff/delta pair losses. '
+                    help='Inverse-frequency reweighting strength for ranking loss. '
                          '0=uniform weights, 0.5=inverse-sqrt frequency, 1.0=inverse frequency.')
 parser.add_argument('--pair_weight_cap', type=float, default=2.0,
                     help='Maximum per-pair weight after normalization. '
@@ -136,13 +123,11 @@ parser.add_argument('--pair_density_alpha', type=float, default=0.0,
                          '0=disabled; larger values emphasize rarer delta ranges.')
 parser.add_argument('--pair_density_bins', type=int, default=6,
                     help='Number of histogram bins used for density-aware pair weighting.')
-parser.add_argument('--output_dir', type=str, default='./KAN_TRY',
+parser.add_argument('--output_dir', type=str, default='./outputs/mac_dta',
                     help='Directory for checkpoints, logs, predictions, and results.')
 parser.add_argument('--ckpt_base_name', type=str, default=None,
                     help='Optional checkpoint base filename. If omitted, uses '
                          'checkpoint_<dataset>_seed<seed>_<exp_name>.')
-parser.add_argument('--force_raw', action='store_true', default=False,
-                    help='Force use of raw (unfixed) CSV even when fixed CSV exists.')
 parser.add_argument('--csv_path', type=str, default=None,
                     help='Optional explicit CSV path with split column.')
 parser.add_argument('--trainable_modules', type=str, default='all',
@@ -151,10 +136,10 @@ parser.add_argument('--trainable_modules', type=str, default='all',
                          'Use "all" to train full model.')
 parser.add_argument('--max_train_batches', type=int, default=-1,
                     help='If >0, limit number of train mini-batches per epoch '
-                         '(useful for support-set adaptation runs).')
+                         'for short runs.')
 
 args = parser.parse_args()
-print('MAC_DTA_ARCHITECTURE=MAC-DTA', flush=True)
+
 args.use_cliff_loss = not args.no_cliff_loss
 args.use_local_branch = not args.no_local_branch
 args.seq_mut_inject = not args.no_seq_mut_inject
@@ -178,16 +163,15 @@ batch_size = args.batch_size
 dataset_name = args.dataset
 
 seed_torch(seed)
-#############################################################################
 _vis = os.environ.get('CUDA_VISIBLE_DEVICES', '(unset)')
 print(f"Seed: {seed}, Exp: {args.exp_name}, device={device}, "
       f"cuda_device_arg={args.cuda_device}, CUDA_VISIBLE_DEVICES={_vis}, "
       f"Cliff: {args.use_cliff_loss}, Lambda: {args.cliff_lambda}, Margin: {args.cliff_margin}, "
       f"LocalBranch+Gating: {args.use_local_branch}, K-hops: {args.local_k_hops}, "
-      f"Patience: {args.patience}, Resume: {args.resume}")
+      f"Patience: {args.patience}")
 
 
-# ── DTADatasetLocal: wraps DTADataset, adds local_mask ────────
+# DTADatasetLocal: wraps DTADataset, adds local_mask
 class DTADatasetLocal(DTADataset):
     """Extends DTADataset by computing a k-hop local_mask per protein graph."""
 
@@ -340,37 +324,13 @@ def weighted_cliff_ranking_loss(model, cliff_batch, device, margin=0.5):
     signs = signs.to(device)
     pair_weights = pair_weights.to(device)
 
-    try:
-        pred_wt, _ = model(wt_data, wt_drug, wt_prot)
-        pred_mut, _ = model(mut_data, mut_drug, mut_prot)
-    except Exception as e:
-        print(
-            "ERROR[cliff_forward]: "
-            f"{type(e).__name__}: {e}; "
-            f"wt_data_batch={getattr(wt_data, 'num_graphs', 'NA')}, "
-            f"mut_data_batch={getattr(mut_data, 'num_graphs', 'NA')}, "
-            f"wt_drug_x_shape={tuple(wt_drug.x.shape) if hasattr(wt_drug, 'x') else 'NA'}, "
-            f"wt_prot_x_shape={tuple(wt_prot.x.shape) if hasattr(wt_prot, 'x') else 'NA'}, "
-            f"mut_drug_x_shape={tuple(mut_drug.x.shape) if hasattr(mut_drug, 'x') else 'NA'}, "
-            f"mut_prot_x_shape={tuple(mut_prot.x.shape) if hasattr(mut_prot, 'x') else 'NA'}"
-        )
-        raise
-
-    if pred_wt.ndim == 1:
-        print(f"WARN[cliff_pred_shape]: pred_wt ndim=1, shape={tuple(pred_wt.shape)}; unsqueeze to [B,1].")
-        pred_wt = pred_wt.unsqueeze(-1)
-    if pred_mut.ndim == 1:
-        print(f"WARN[cliff_pred_shape]: pred_mut ndim=1, shape={tuple(pred_mut.shape)}; unsqueeze to [B,1].")
-        pred_mut = pred_mut.unsqueeze(-1)
-
+    pred_wt, _ = model(wt_data, wt_drug, wt_prot)
+    pred_mut, _ = model(mut_data, mut_drug, mut_prot)
     pair_losses = F.margin_ranking_loss(
         pred_wt.view(-1), pred_mut.view(-1), signs,
         margin=margin, reduction='none'
     )
     return (pair_losses * pair_weights).mean()
-
-
-# ── KAN prediction head (replaces final nn.Linear) ───────────
 
 
 class KANLinear(nn.Module):
@@ -466,21 +426,7 @@ class KANLinear(nn.Module):
 
 
 class KANHead(nn.Module):
-    """
-    KAN prediction head replacing the final nn.Linear(hidden_dim*2, 1).
-
-    Input:  fused representation [B, in_features] — values in [0, ∞) after ReLU.
-    Output: scalar affinity prediction [B].
-
-    Pipeline:
-        fused → LayerNorm → clamp(−3, 3) → KANLinear(in, 1) → squeeze
-
-    LayerNorm centers and scales the post-ReLU representation so that the
-    B-spline grid (range [−3, 3]) is well-utilized.  The clamp matches the
-    grid range and prevents order-0 basis functions from returning all-zeros.
-    Small-noise init of spline weights ensures the head starts as a near-linear
-    predictor (equivalent to the replaced nn.Linear) and adapts gradually.
-    """
+    """Normalize and clamp fused features to the spline grid before affinity prediction."""
 
     def __init__(self, in_features: int,
                  grid_size: int = 5, spline_order: int = 3):
@@ -501,13 +447,13 @@ class KANHead(nn.Module):
         return self.kan(x).squeeze(-1)
 
 
-# ── PMHGT with local branch ──────────────────────────────────
+# PMHGT with local branch
 class PMHGT(nn.Module):
     def __init__(self, embedding_dim, lstm_dim, hidden_dim, dropout_rate,
                  alpha, n_heads, bilstm_layers=2, protein_vocab=26,
                  smile_vocab=45, theta=0.5, use_local_branch=True,
                  seq_mut_inject=True, graph_mut_inject=True,
-                 residual_gate_scale=0.1, use_delta_head=False):
+                 residual_gate_scale=0.1):
         super(PMHGT, self).__init__()
         self.is_bidirectional = True
         self.theta = theta
@@ -590,34 +536,16 @@ class PMHGT(nn.Module):
         self.p_norm = nn.LayerNorm(512)
         self.lin_p2 = nn.Linear(512, 256)
 
-        # ── mutation-center local branch + residual correction ────────────────
+        # mutation-center local branch + residual correction
         self.use_local_branch = use_local_branch
-        self.use_delta_head = use_delta_head
-        # fusion_dim stays at hidden_dim * 4 = 1024 regardless of whether the
-        # local branch is active.
         fusion_dim = hidden_dim * 4
         if use_local_branch:
             self.mut_local = MutLocalBranch(
                 in_dim=512, hidden_dim=hidden_dim, out_dim=hidden_dim
             )
-            # MutCondGating now produces residual deltas (not multiplicative
-            # gates). Zero-init ensures the module starts as identity.
             self.mut_gating = MutCondGating(
                 local_dim=hidden_dim, hidden_dim=hidden_dim,
                 scale=residual_gate_scale
-            )
-
-        # ── DeltaHead: predicts Δaffinity from fused representation diff ─────
-        # Uses MutLocalDeltaBranch when local_branch is on, else falls back to
-        # fused representation arithmetic (diff + hadamard only).
-        if use_delta_head:
-            self.mut_local_delta = MutLocalDeltaBranch(
-                in_dim=512, hidden_dim=hidden_dim, out_dim=hidden_dim
-            )
-            self.delta_head = DeltaHead(
-                delta_dim=hidden_dim,   # local_delta_emb dim
-                hidden_dim=hidden_dim * 2,  # fused repr dim (out_fc1 output)
-                dropout=0.2
             )
 
         self.fusion_graph_seq = nn.Linear(fusion_dim, hidden_dim * 2)
@@ -631,18 +559,12 @@ class PMHGT(nn.Module):
         smiles_lengths = data.smiles_lengths
         protein_lengths = data.protein_lengths
 
-        # ── sequence branches ──
+        # sequence branches
         smiles_emb = self.smiles_embed(smiles)
         smiles_emb = self.smiles_input_fc(smiles_emb)
         smiles_emb = self.enhance1(smiles_emb)
 
         protein_emb = self.protein_embed(protein)
-        # Sequence-side mutation injection (controlled by --no_seq_mut_inject).
-        # When disabled: mutation signal enters ONLY through the graph branch
-        # (x_mut node embedding + MutLocalBranch residual correction).
-        # This avoids the LSTM temporal spreading of mutation flags into every
-        # position of protein_out, which can overwhelm the backbone's learned
-        # sequence representation on non-mutant samples.
         if self.seq_mut_inject and hasattr(data, 'mut_flag_seq'):
             mut_flag_seq = data.mut_flag_seq.to(device).view(batchsize, -1)
             protein_emb = protein_emb + self.mut_seq_embed(mut_flag_seq)
@@ -665,13 +587,10 @@ class PMHGT(nn.Module):
         smiles_out, _ = self.out_attentions3(drug, mask_drug_grouped)
         protein_out, _ = self.out_attentions2(prot, mask_prot_grouped)
 
-        # ── graph branches ──
+        # graph branches
         x_aa = self.proj_aa(self.one_hot_embed(stu_p.native_x.long()))
         stu_p.x = stu_p.x.to(torch.float32)
         x_esm = self.proj_esm(stu_p.x)
-        # --no_graph_mut_inject: set x_mut to 0 so graph nodes receive no direct
-        # mutation signal.  Combined with --no_local_branch and --no_seq_mut_inject
-        # this gives the cleanest "PMHGT backbone" ablation baseline (C-group).
         if self.graph_mut_inject:
             x_mut = self.mut_embed(stu_p.mut_flag.long())
         else:
@@ -680,27 +599,7 @@ class PMHGT(nn.Module):
 
         gcn_n_featp, gcn_g_featp = self.gcn_p(x_prot, stu_p)
 
-        # ── mutation-conditioned residual correction ──────────────────────────
-        # Design principles:
-        #
-        # 1. Identity-preserving multiplicative gate:
-        #    protein_out  = protein_out  * (1 + delta_seq)
-        #    gcn_g_featp  = gcn_g_featp  * (1 + delta_graph)
-        #    When delta=0 (zero-init of fc2), output == input strictly.
-        #    Using (1+delta) rather than pure additive (x+delta) preserves the
-        #    "per-dimension scale modulation" semantic and is robust to the
-        #    magnitude of protein_out.
-        #
-        # 2. WT masking — the most critical fix:
-        #    For WT samples local_mask is all-False; MutLocalBranch returns the
-        #    learnable no_mut_token.  Under the old design, *every* WT sample
-        #    was gated by this random token, corrupting backbone representations
-        #    for the vast majority of the training data.
-        #    Fix: compute graph_has_local (True only for samples that have ≥1
-        #    node in their k-hop mutation neighbourhood), and apply delta only
-        #    to those samples.  WT samples get strict identity.
-        #
-        # 3. fc2 zero-init (MutCondGating): already applied in mut_local.py.
+        # Apply mutation-conditioned gating only to mutant samples.
         if self.use_local_branch:
             if hasattr(stu_p, 'local_mask'):
                 from macdta_multisite import pool_centers_mean
@@ -719,7 +618,6 @@ class PMHGT(nn.Module):
 
             delta_seq, delta_graph = self.mut_gating(local_emb)
 
-            # Apply delta only to mutant samples; WT walks strict identity.
             # mask: [B, 1] float, 1.0 for mutant, 0.0 for WT.
             mut_mask = graph_has_local.float().unsqueeze(-1)  # [B, 1]
             masked_delta_seq   = delta_seq   * mut_mask
@@ -731,7 +629,7 @@ class PMHGT(nn.Module):
         xd = self.proj_uni(stu_d.x.float())
         gcn_n_featd, gcn_g_featd = self.gcn_d(xd, stu_d)
 
-        # ── fusion (dimension unchanged: hidden_dim * 4 = 1024) ──────────────
+        # Fuse sequence and graph representations.
         joint_emb = torch.cat([protein_out, smiles_out], dim=1)
         joint_stu = torch.cat([gcn_g_featp, gcn_g_featd], dim=-1)
         out = torch.cat([joint_emb, joint_stu], dim=-1)
@@ -745,46 +643,7 @@ class PMHGT(nn.Module):
         fused = self.dropout(self.relu(self.fusion_graph_seq(out)))
         out = self.kan_head(fused)
 
-        return out, fused  # fused: [B, hidden_dim*2] for DeltaHead use
-
-    def forward_pair(self, data_wt, drug_wt, prot_wt, data_mut, drug_mut, prot_mut):
-        """
-        Forward pass for a (WT, Mut) cliff pair.
-        Returns:
-            pred_wt  : [B] scalar affinity prediction for WT
-            pred_mut : [B] scalar affinity prediction for Mut
-            delta_pred : [B] predicted Δaffinity from DeltaHead
-        """
-        pred_wt,  fused_wt  = self.forward(data_wt,  drug_wt,  prot_wt)
-        pred_mut, fused_mut = self.forward(data_mut, drug_mut, prot_mut)
-
-        if self.use_delta_head:
-            # Rebuild the protein graph node representation exactly as in forward().
-            x_aa_mut = self.proj_aa(self.one_hot_embed(prot_mut.native_x.long()))
-            prot_mut.x = prot_mut.x.to(torch.float32)
-            x_esm_mut = self.proj_esm(prot_mut.x)
-            if self.graph_mut_inject:
-                x_mut_mut = self.mut_embed(prot_mut.mut_flag.long())
-            else:
-                x_mut_mut = torch.zeros(x_aa_mut.size(0), x_aa_mut.size(-1),
-                                        device=x_aa_mut.device)
-            x_prot_mut = F.relu(x_aa_mut + x_esm_mut + x_mut_mut)
-
-            # Local structural delta between mut and wt protein graphs
-            local_delta_emb = self.mut_local_delta(
-                x_prot_mut, prot_mut.edge_index,
-                prot_mut.local_mask if hasattr(prot_mut, 'local_mask') else
-                    torch.zeros(prot_mut.x.size(0), dtype=torch.bool, device=prot_mut.x.device),
-                prot_mut.batch, pred_mut.size(0)
-            )[1]  # index [1] = local_delta_emb
-
-            diff_feat     = fused_mut - fused_wt           # [B, hidden_dim*2]
-            hadamard_feat = fused_mut * fused_wt           # [B, hidden_dim*2]
-            delta_pred = self.delta_head(local_delta_emb, diff_feat, hadamard_feat)
-        else:
-            delta_pred = pred_mut - pred_wt  # fallback: arithmetic diff
-
-        return pred_wt, pred_mut, delta_pred
+        return out, fused
 
     def generate_masks(self, adj, adj_sizes, n_heads):
         out = torch.ones(adj.shape[0], adj.shape[1])
@@ -797,42 +656,13 @@ class PMHGT(nn.Module):
         return out.to(device=adj.device, dtype=adj.dtype)
 
 
-def smiles_to_graph(smile):
-    mol = Chem.MolFromSmiles(smile)
-    c_size = mol.GetNumAtoms()
-    edges = []
-    for bond in mol.GetBonds():
-        edges.append([bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()])
-    g = nx.Graph(edges).to_directed()
-    edge_index = []
-    mol_adj = np.zeros((c_size, c_size))
-    for e1, e2 in g.edges:
-        mol_adj[e1, e2] = 1
-    mol_adj += np.matrix(np.eye(mol_adj.shape[0]))
-    index_row, index_col = np.where(mol_adj >= 0.5)
-    for i, j in zip(index_row, index_col):
-        edge_index.append([i, j])
-    edge_index = np.array(edge_index)
-    return c_size, edge_index
-
-
-#############################################################################
 # Data loading — paths resolved relative to DATA_ROOT
-#############################################################################
 
-fixed_csv = os.path.join(DATA_ROOT, 'observations.csv')
-raw_csv = os.path.join(DATA_ROOT, f'{dataset_name}_processed.csv')
-if args.csv_path:
-    csv_path = args.csv_path
-elif args.force_raw:
-    csv_path = raw_csv
-else:
-    csv_path = fixed_csv if os.path.exists(fixed_csv) else raw_csv
+csv_path = args.csv_path or os.path.join(DATA_ROOT, 'observations.csv')
 print(f"Reading data from: {csv_path}")
 df = pd.read_csv(csv_path)
 
 smiles = set(df['compound_iso_smiles'])
-target = set(df['target_key'])
 
 target_seq = {}
 seq_col = 'fixed_target_sequence' if 'fixed_target_sequence' in df.columns else 'target_sequence'
@@ -842,41 +672,6 @@ for i in range(len(df)):
         seq = df.loc[i, 'target_sequence']
     target_seq[df.loc[i, 'target_key']] = seq
 
-smiles_graph = {}
-for sm in smiles:
-    _, graph = smiles_to_graph(sm)
-    smiles_graph[sm] = graph
-
-target_uniprot_dict = {}
-target_process_start = {}
-target_process_end = {}
-for i in range(len(df)):
-    t = df.loc[i, 'target_key']
-    if dataset_name == 'kiba':
-        uniprot = df.loc[i, 'target_key']
-    else:
-        uniprot = df.loc[i, 'uniprot']
-    target_uniprot_dict[t] = uniprot
-    target_process_start[t] = df.loc[i, 'target_sequence_start']
-    target_process_end[t] = df.loc[i, 'target_sequence_end']
-
-contact_dir = os.path.join(DATA_ROOT, f'target_contact_map_{dataset_name}')
-target_graph = {}
-
-
-def target_to_graph(target_key, target_sequence, contact_dir, start, end):
-    target_edge_index = []
-    target_size = len(target_sequence)
-    contact_file = os.path.join(contact_dir, target_key + '.npy')
-    contact_map = np.load(contact_file)
-    contact_map = contact_map[start:end, start:end]
-    index_row, index_col = np.where(contact_map > 0.8)
-    for i, j in zip(index_row, index_col):
-        target_edge_index.append([i, j])
-    target_edge_index = np.array(target_edge_index)
-    return target_size, target_edge_index
-
-
 vocab_dir = os.path.join(DATA_ROOT, 'Vocab')
 drug_vocab = WordVocab.load_vocab(os.path.join(vocab_dir, 'smiles_vocab.pkl'))
 target_vocab = WordVocab.load_vocab(os.path.join(vocab_dir, 'protein_vocab.pkl'))
@@ -884,7 +679,6 @@ target_vocab = WordVocab.load_vocab(os.path.join(vocab_dir, 'protein_vocab.pkl')
 tar_len = 1000
 seq_len = 100
 
-smiles_idx = {}
 smiles_emb = {}
 smiles_len = {}
 for sm in smiles:
@@ -913,15 +707,7 @@ for sm in smiles:
 
     smiles_emb[sm] = torch.tensor(X)
 
-    if not smiles_idx.__contains__(sm):
-        tem = []
-        for i, c in enumerate(X):
-            if atom_dict.__contains__(c):
-                tem.append(i)
-        smiles_idx[sm] = tem
-
 target_emb = {}
-from protein_token_alignment import ProteinLengths
 target_len = ProteinLengths()
 for k in target_seq:
     seq = target_seq[k]
@@ -961,19 +747,15 @@ DatasetClass = DTADatasetLocal if args.use_local_branch else DTADataset
 extra_kwargs = {'k_hops': args.local_k_hops} if args.use_local_branch else {}
 
 dataset = DatasetClass(
-    root=DATA_ROOT, path=csv_path,
+    path=csv_path,
     smiles_emb=smiles_emb, target_emb=target_emb,
-    smiles_idx=smiles_idx, smiles_graph=smiles_graph,
-    target_graph=target_graph,
     smiles_len=smiles_len, target_len=target_len,
     protein_graph_dir=protein_graph_dir,
     drug_graph_file=drug_graph_path,
-    dataset_name=dataset_name,
     mutation_info_path=mutation_info_path,
     **extra_kwargs,
 )
 
-original_dataset_name = dataset_name
 
 output_dir = args.output_dir
 os.makedirs(output_dir, exist_ok=True)
@@ -987,8 +769,7 @@ model = PMHGT(embedding_dim=256, lstm_dim=128, hidden_dim=256, dropout_rate=0.2,
               use_local_branch=args.use_local_branch,
               seq_mut_inject=args.seq_mut_inject,
               graph_mut_inject=args.graph_mut_inject,
-              residual_gate_scale=args.residual_gate_scale,
-              use_delta_head=args.use_delta_head).to(device)
+              residual_gate_scale=args.residual_gate_scale).to(device)
 
 
 def apply_trainable_modules(model_obj, module_text: str):
@@ -1038,41 +819,13 @@ if __name__ == "__main__":
     )
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, NUM_EPOCHS, eta_min=1e-5, last_epoch=-1)
 
-    # ── checkpoint resume ──────────────────────────────────────────
-    start_epoch = 0
     best_mse = 1000
     best_epoch = -1
     val2 = float('inf')
     no_improve_count = 0
 
-    resume_path = args.resume
-    if resume_path is None:
-        resume_path = model_file_name if os.path.exists(model_file_name) else None
-
-    if resume_path and os.path.exists(resume_path):
-        state_path = resume_path.replace('.pt', '_state.pt')
-        model.load_state_dict(torch.load(resume_path, map_location=device, weights_only=False))
-        if os.path.exists(state_path):
-            state = torch.load(state_path, map_location='cpu', weights_only=False)
-            start_epoch = state['epoch']
-            best_mse = state['best_mse']
-            best_epoch = state['best_epoch']
-            val2 = state.get('best_test_mse', float('inf'))
-            no_improve_count = state.get('no_improve_count', 0)
-            try:
-                optimizer.load_state_dict(state['optimizer'])
-            except ValueError as e:
-                print(f"WARNING: optimizer state not loaded due to param-group mismatch "
-                      f"(likely from trainable_modules change): {e}")
-            schedule.load_state_dict(state['scheduler'])
-            print(f"Resumed from epoch {start_epoch}, best_val_mse={best_mse:.4f}")
-        else:
-            print(f"Loaded model weights from {resume_path} (no optimizer state found)")
-    else:
-        print("Starting from scratch")
-
-    # ── data split ──────────────────────────────────────────────────
-    dataset_df = dataset.data
+    # data split
+    dataset_df = dataset.frame
     train_indices = dataset_df[dataset_df['split'] == 'train'].index.tolist()
     val_indices = dataset_df[dataset_df['split'] == 'val'].index.tolist()
     test_indices = dataset_df[dataset_df['split'] == 'test'].index.tolist()
@@ -1103,20 +856,12 @@ if __name__ == "__main__":
     )
     print(f"Split: train={len(train_dataset)}, val={len(val_dataset)}, test={len(test_dataset)}")
 
-    # ── teacher distillation: load pre-computed soft labels ──────────────────────
-    # teacher_preds_tensor[global_idx] = frozen-teacher prediction for dataset[global_idx].
-    # NaN entries = teacher could not process that sample (missing graph etc.).
-    # (default split='all' so all global indices are covered)
+    # Teacher predictions follow the full observation table in row_id order.
     teacher_preds_tensor = None
-    # is_cliff_sample_tensor[global_idx] = True if that sample appears in any cliff pair.
-    # Indexed by global dataset index so KD masking works correctly in the training loop.
     is_cliff_sample_tensor = None
 
     if args.teacher_pred_file and os.path.exists(args.teacher_pred_file):
         teacher_preds_np = np.load(args.teacher_pred_file)
-        # Sanity check: the .npy must cover every row of dataset_df by global index.
-        # A length mismatch means the file was generated from a different dataset split
-        # or an older version of the CSV, which would silently mis-index all KD targets.
         assert len(teacher_preds_np) == len(dataset_df), (
             f"[KD] teacher_preds length ({len(teacher_preds_np)}) != "
             f"dataset length ({len(dataset_df)}).  "
@@ -1129,14 +874,10 @@ if __name__ == "__main__":
               f"kd_lambda={args.kd_lambda}")
 
         if args.kd_noncliff_only and os.path.exists(train_pair_csv):
-            # Build a boolean tensor indexed by global dataset index.
-            # Correct approach: look up each (smiles, target_key) pair in the dataset
-            # DataFrame and mark those global indices as cliff samples.
+            # Exclude both endpoints of each training pair from distillation.
             cliff_df = pd.read_csv(train_pair_csv)
             is_cliff_np = np.zeros(len(dataset_df), dtype=bool)
 
-            # Collect all (compound_iso_smiles, target_key) tuples that appear in
-            # any cliff pair (both wt and mut sides).
             cliff_pairs_set = set()
             pair_col_specs = [
                 ('drug_smiles', 'wt_target_key'),
@@ -1149,7 +890,6 @@ if __name__ == "__main__":
                     for sm, tgt in zip(cliff_df[col_sm], cliff_df[col_tgt]):
                         cliff_pairs_set.add((sm, tgt))
 
-            # Mark matching rows in dataset_df as cliff samples.
             for row_idx, row in dataset_df.iterrows():
                 key = (row.get('compound_iso_smiles', ''), row.get('target_key', ''))
                 if key in cliff_pairs_set:
@@ -1166,7 +906,7 @@ if __name__ == "__main__":
     elif args.teacher_pred_file:
         print(f"WARNING: teacher_pred_file '{args.teacher_pred_file}' not found, KD disabled.")
 
-    # ── cliff pair iterator ─────────────────────────────────────────
+    # cliff pair iterator
     cliff_iter = None
     if args.use_cliff_loss:
         cliff_pair_ds = CliffPairDataset(train_pair_csv, dataset, split='train')
@@ -1196,47 +936,13 @@ if __name__ == "__main__":
         else:
             print("WARNING: No cliff pairs for training, cliff loss disabled")
 
-    # ── delta head pair iterator (reuses CliffPairDataset) ─────────
-    delta_pair_iter = None
-    if args.use_delta_head:
-        _delta_pair_ds = CliffPairDataset(train_pair_csv, dataset, split='train')
-        if len(_delta_pair_ds) > 0:
-            delta_pair_iter = PairBatchIterator(
-                _delta_pair_ds,
-                batch_size=args.cliff_batch_size,
-                sampling=args.pair_sampling,
-                reweight_alpha=args.pair_reweight_alpha,
-                seed=args.seed + 17,
-                gene_balance_ratio=args.gene_balance_ratio,
-                weight_cap=args.pair_weight_cap,
-                density_weighting=args.pair_density_weighting,
-                density_alpha=args.pair_density_alpha,
-                density_bins=args.pair_density_bins,
-            )
-            print(f"DeltaHead enabled: {len(_delta_pair_ds)} train pairs, "
-                  f"delta_lambda={args.delta_lambda}, warmup={args.cliff_warmup_epochs} epochs, "
-                  f"pair_sampling={args.pair_sampling}, "
-                  f"gene_balance_ratio={args.gene_balance_ratio}, "
-                  f"pair_reweight_alpha={args.pair_reweight_alpha}, "
-                  f"pair_weight_cap={args.pair_weight_cap}, "
-                  f"pair_density_weighting={args.pair_density_weighting}, "
-                  f"pair_density_alpha={args.pair_density_alpha}, "
-                  f"pair_density_bins={args.pair_density_bins}")
-        else:
-            print("WARNING: No cliff pairs found, DeltaHead disabled")
-
-
-    def train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter=None,
-                        delta_pair_iter=None):
+    def train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter=None):
         model.train()
         loss_fn = torch.nn.MSELoss()
-        kd_loss_fn = torch.nn.MSELoss()
         total_mse_loss = 0
         total_kd_loss = 0
         total_kd_valid_samples = 0   # number of samples that actually enter KD loss
         total_cliff_loss = 0
-        total_delta_loss = 0
-        delta_call_count = 0
 
         use_cliff = (cliff_iter is not None and epoch >= args.cliff_warmup_epochs)
         if use_cliff and args.cliff_rampup_epochs > 0:
@@ -1246,8 +952,6 @@ if __name__ == "__main__":
             cur_lambda = args.cliff_lambda if use_cliff else 0.0
 
         use_kd = (teacher_preds_tensor is not None and args.kd_lambda > 0)
-        use_delta = (delta_pair_iter is not None and args.use_delta_head
-                     and epoch >= args.cliff_warmup_epochs)
 
         cliff_call_count = 0
         total_mutant_samples = 0
@@ -1268,34 +972,19 @@ if __name__ == "__main__":
 
             loss = mse_loss
 
-            # ── track mutant sample ratio (diagnostic) ───────────────────────────
-            # Counts how many samples in this batch actually have a mutant local
-            # neighbourhood (local_mask has ≥1 True node).  Printed once per epoch
-            # to confirm the mutation pathway is active for the expected fraction.
             if hasattr(stru_p, 'local_mask') and stru_p.local_mask.any():
                 bsz = len(data_batch.sm)
                 mutant_graph_ids = stru_p.batch[stru_p.local_mask].unique()
                 total_mutant_samples += len(mutant_graph_ids)
             total_samples += len(data_batch.sm)
 
-            # ── Knowledge Distillation loss ───────────────────────────────────────
-            # teacher_preds_tensor is indexed by global dataset index (sample_idx).
-            # Two guards before computing KD loss:
-            #   1. NaN mask  – teacher_preds entries are NaN for samples the teacher
-            #      could not process (missing graph).  Passing NaN to MSELoss gives
-            #      NaN gradients and silently corrupts training.
-            #   2. noncliff mask (optional) – when --kd_noncliff_only is set, cliff
-            #      samples are allowed to deviate from teacher (teacher fails there
-            #      anyway).  Mask is indexed by global dataset index, NOT by string
-            #      ID sets, to avoid false positives from shared SMILES / target keys.
+            # Distill only from available teacher predictions on eligible rows.
             if use_kd and hasattr(data_batch, 'sample_idx'):
                 batch_indices = data_batch.sample_idx.view(-1).long().cpu()
                 teacher_targets = teacher_preds_tensor[batch_indices.cpu()].to(device)
 
-                # Guard 1: NaN mask
                 valid_mask = ~torch.isnan(teacher_targets)
 
-                # Guard 2: noncliff mask (applied only when flag is set and tensor exists)
                 if args.kd_noncliff_only and is_cliff_sample_tensor is not None:
                     noncliff_mask = ~is_cliff_sample_tensor[batch_indices.cpu()].to(device)
                     valid_mask = valid_mask & noncliff_mask
@@ -1309,7 +998,7 @@ if __name__ == "__main__":
                     total_kd_loss += kd_loss.item()
                     total_kd_valid_samples += int(valid_mask.sum().item())
 
-            # ── Cliff ranking loss ────────────────────────────────────────────────
+            # Cliff ranking loss
             if use_cliff and (batch_idx % args.cliff_freq == 0):
                 cliff_batch = cliff_iter.get_batch()
                 rank_loss = weighted_cliff_ranking_loss(
@@ -1319,30 +1008,6 @@ if __name__ == "__main__":
                 total_cliff_loss += rank_loss.item()
                 cliff_call_count += 1
 
-            # ── DeltaHead loss ────────────────────────────────────────────────────
-            # Sample a (WT, Mut) cliff pair batch, run forward_pair(), compute
-            # MSE between predicted Δ and true Δ (= y_mut - y_wt from labels).
-            if use_delta and (batch_idx % args.cliff_freq == 0):
-                pair_batch = delta_pair_iter.get_batch()
-                try:
-                    # pair_batch: [data_wt, drug_wt, prot_wt,
-                    #              data_mut, drug_mut, prot_mut, signs, pair_weights]
-                    d_wt, dr_wt, pr_wt, d_mut, dr_mut, pr_mut, _signs, pair_weights = [
-                        x.to(device) for x in pair_batch
-                    ]
-                    true_delta = (d_mut.y - d_wt.y).float().to(device)
-                    _, _, delta_pred = model.forward_pair(
-                        d_wt, dr_wt, pr_wt, d_mut, dr_mut, pr_mut
-                    )
-                    delta_loss = F.mse_loss(delta_pred.float(), true_delta, reduction='none')
-                    delta_loss = (delta_loss.view(-1) * pair_weights.view(-1)).mean()
-                    loss = loss + args.delta_lambda * delta_loss
-                    total_delta_loss += delta_loss.item()
-                    delta_call_count += 1
-                except Exception as e:
-                    print(f"WARNING: DeltaHead batch skipped at epoch {epoch}, batch {batch_idx}: "
-                          f"{type(e).__name__}: {e}")
-
             loss.backward()
             optimizer.step()
 
@@ -1350,7 +1015,6 @@ if __name__ == "__main__":
         avg_mse   = total_mse_loss / n_batches
         avg_kd    = total_kd_loss / n_batches if use_kd else 0
         avg_cliff = total_cliff_loss / cliff_call_count if cliff_call_count > 0 else 0
-        avg_delta = total_delta_loss / delta_call_count if delta_call_count > 0 else 0
         current_lr = optimizer.param_groups[0]['lr']
         mutant_ratio = total_mutant_samples / total_samples if total_samples > 0 else 0
         kd_coverage = total_kd_valid_samples / total_samples if (use_kd and total_samples > 0) else 0
@@ -1359,16 +1023,14 @@ if __name__ == "__main__":
               (f"  KD loss: {avg_kd:.4f} (lambda={args.kd_lambda:.2f},"
                f" kd_coverage={kd_coverage:.3f} [{total_kd_valid_samples}/{total_samples}])"
                if use_kd else "") +
-              (f"  Cliff loss: {avg_cliff:.4f} (lambda={cur_lambda:.3f}, calls={cliff_call_count})" if use_cliff else "") +
-              (f"  Delta loss: {avg_delta:.4f} (lambda={args.delta_lambda:.2f}, calls={delta_call_count})" if use_delta else ""))
+              (f"  Cliff loss: {avg_cliff:.4f} (lambda={cur_lambda:.3f}, calls={cliff_call_count})" if use_cliff else ""))
 
 
-    # ── training loop ──────────────────────────────────────────────
+    # training loop
     if args.eval_only:
         print("eval_only mode: skipping training loop")
-    for epoch in range(0 if args.eval_only else start_epoch, 0 if args.eval_only else NUM_EPOCHS):
-        train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter,
-                        delta_pair_iter=delta_pair_iter)
+    for epoch in range(0 if args.eval_only else NUM_EPOCHS):
+        train_one_epoch(model, train_loader, optimizer, epoch, cliff_iter)
 
         G, P = predicting(model, val_loader)
         val1 = get_mse(G, P)
@@ -1387,16 +1049,6 @@ if __name__ == "__main__":
                   f'({no_improve_count}/{args.patience if args.patience > 0 else "∞"}); '
                   f'best_val={best_mse:.4f}, best_test_mse={val2:.4f}')
 
-        torch.save({
-            'epoch': epoch + 1,
-            'best_mse': best_mse,
-            'best_epoch': best_epoch,
-            'best_test_mse': val2,
-            'no_improve_count': no_improve_count,
-            'optimizer': optimizer.state_dict(),
-            'scheduler': schedule.state_dict(),
-        }, model_file_name.replace('.pt', '_state.pt'))
-
         schedule.step()
 
         if args.patience > 0 and no_improve_count >= args.patience:
@@ -1404,22 +1056,17 @@ if __name__ == "__main__":
                   f"(no improvement for {args.patience} epochs)")
             break
 
-    # ── final evaluation ──────────────────────────────────────────
+    # final evaluation
     print(f"\n{'='*60}")
-    print(f"Training complete. Best epoch: {best_epoch}")
-    print(f"Loading best model from {model_file_name}")
-    if not os.path.exists(model_file_name):
-        raise FileNotFoundError(
-            f"Checkpoint not found: {model_file_name}. "
-            f"If using --eval_only, provide --resume <checkpoint.pt> "
-            f"or ensure the default checkpoint exists."
-        )
-    model.load_state_dict(
-        torch.load(model_file_name, map_location=device, weights_only=False)
-    )
+    if not args.eval_only:
+        if best_epoch < 1:
+            raise RuntimeError("Training did not produce a valid checkpoint")
+        print(f"Training complete. Best epoch: {best_epoch}")
+    print(f"Evaluating {model_file_name}")
+    model.load_state_dict(torch.load(model_file_name, map_location=device, weights_only=True))
 
     G_test, P_test = predicting(model, test_loader)
-    cindex, rm2, mse, pearson, spearman = calculate_metrics_and_return(G_test, P_test, test_loader)
+    cindex, rm2, mse, pearson, spearman = calculate_metrics_and_return(G_test, P_test)
     print(f"CI: {cindex:.4f}, RM2: {rm2:.4f}, MSE: {mse:.4f}, Pearson: {pearson:.4f}, Spearman: {spearman:.4f}")
 
     cliff_results = evaluate_cliff(G_test, P_test, dataset_df, eval_pair_csv, split='test')
@@ -1434,13 +1081,14 @@ if __name__ == "__main__":
         pred_df.to_csv(pred_path, index=False)
         print(f"Test predictions saved to {pred_path}")
 
-    results_path = os.path.join(output_dir, f'{ckpt_name}_results.txt')
+    suffix = 'evaluation' if args.eval_only else 'results'
+    results_path = os.path.join(output_dir, f'{ckpt_name}_{suffix}.txt')
     with open(results_path, 'w') as f:
         f.write(f"Experiment: {args.exp_name}\n")
         f.write(f"Seed: {seed}\n")
-        f.write(f"Best epoch: {best_epoch}\n")
+        if not args.eval_only:
+            f.write(f"Best epoch: {best_epoch}\n")
         f.write(f"LocalBranch+Gating: {args.use_local_branch}, K-hops: {args.local_k_hops}\n")
-        f.write(f"DeltaHead: {args.use_delta_head}, delta_lambda: {args.delta_lambda}\n")
         f.write(f"CI: {cindex:.4f}, RM2: {rm2:.4f}, MSE: {mse:.4f}, "
                 f"Pearson: {pearson:.4f}, Spearman: {spearman:.4f}\n")
         if cliff_results:
@@ -1448,4 +1096,3 @@ if __name__ == "__main__":
                 f.write(f"{k}: {v}\n")
         f.write(f"\nArgs: {vars(args)}\n")
     print(f"Results saved to {results_path}")
-    print("KAN head experiment complete.")
