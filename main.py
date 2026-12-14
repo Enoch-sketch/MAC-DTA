@@ -124,7 +124,7 @@ def select_device(value: str) -> int:
     try:
         import torch
     except ImportError as exc:
-        raise RuntimeError("PyTorch is not installed; run pip install -r requirements.txt") from exc
+        raise RuntimeError("PyTorch is not installed. See Requirements in README.md.") from exc
     return 0 if torch.cuda.is_available() else -1
 
 
