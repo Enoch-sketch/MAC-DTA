@@ -56,3 +56,8 @@ python curation/pair.py
 - tqdm==4.67.1
 - networkx==3.1
 - xlrd==2.0.2
+
+## Citation
+
+If you find this work useful in your research, please consider citing the
+MAC-DTA article. The complete citation will be added after publication.
