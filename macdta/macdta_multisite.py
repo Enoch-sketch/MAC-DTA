@@ -5,8 +5,6 @@ from pathlib import Path
 
 import torch
 
-
-ARCHITECTURE = "MAC-DTA"
 AUDITED = json.loads(Path(__file__).with_name("audited_multisites.json").read_text())
 
 
@@ -36,14 +34,25 @@ def reconcile_audited_multisites(frame, info):
         rows = frame.loc[frame.target_key.eq(key)]
         if rows.empty:
             continue
-        sequences = rows.get("fixed_target_sequence", rows["target_sequence"]).fillna(rows["target_sequence"])
-        if (set(sequences) != {record["mutant"]} or set(rows.uniprot) != {record["uniprot"]}
-                or set(rows.target_sequence_start) != {record["window_start"]}):
-            raise ValueError(f"{key}: sequence, accession or window differs from the audited multisite input")
+        sequences = rows.get("fixed_target_sequence", rows["target_sequence"]).fillna(
+            rows["target_sequence"]
+        )
+        if (
+            set(sequences) != {record["mutant"]}
+            or set(rows.uniprot) != {record["uniprot"]}
+            or set(rows.target_sequence_start) != {record["window_start"]}
+        ):
+            raise ValueError(
+                f"{key}: sequence, accession or window differs from the audited multisite input"
+            )
         reference, mutant = record["reference"], record["mutant"]
-        expected = {int(pos) - 1 - int(record["window_start"]): (old, new)
-                    for old, pos, new in record["substitutions"]}
-        observed = {i: (old, new) for i, (old, new) in enumerate(zip(reference, mutant)) if old != new}
+        expected = {
+            int(pos) - 1 - int(record["window_start"]): (old, new)
+            for old, pos, new in record["substitutions"]
+        }
+        observed = {
+            i: (old, new) for i, (old, new) in enumerate(zip(reference, mutant)) if old != new
+        }
         if len(reference) != len(mutant) or expected != observed or len(expected) < 2:
             raise ValueError(f"{key}: invalid audited multisite record")
         if key not in info:
@@ -51,8 +60,9 @@ def reconcile_audited_multisites(frame, info):
         declared = mutation_sites(info[key])
         if declared and declared != tuple(sorted(expected)):
             raise ValueError(f"{key}: explicit mutation coordinates differ from the audited sites")
-        info[key].update(is_mutant=True, in_window=True, mutated_idx=-1,
-                         mutated_indices=sorted(expected))
+        info[key].update(
+            is_mutant=True, in_window=True, mutated_idx=-1, mutated_indices=sorted(expected)
+        )
 
 
 def add_local_mask(graph, radius, build_local_mask):

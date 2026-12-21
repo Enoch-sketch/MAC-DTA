@@ -4,16 +4,13 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import importlib.metadata
 import json
 import shlex
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 from typing import Any
-
 
 ROOT = Path(__file__).resolve().parent
 MAIN_CONFIG = ROOT / "configs" / "mac_dta.json"
@@ -25,19 +22,20 @@ def load_json(path: Path) -> dict[str, Any]:
         return json.load(handle)
 
 
-def count_csv(path: Path, split_column: str) -> tuple[int, Counter[str]]:
-    counts: Counter[str] = Counter()
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        rows = 0
-        for row in reader:
-            rows += 1
-            counts[row.get(split_column, "<missing>")] += 1
-    return rows, counts
-
-
 def verify_repository(verbose: bool = True) -> list[str]:
     required = [
+        "configs/mac_dta.json",
+        "evaluate_pairs.py",
+        "macdta/audited_multisites.json",
+        "macdta/network.py",
+        "macdta/checkpoint.py",
+        "macdta/validation.py",
+        "macdta/pool.py",
+        "macdta/build_vocab.py",
+        "macdta/macdta_multisite.py",
+        "macdta/protein_token_alignment.py",
+        "macdta/utils.py",
+        "data/davis/quantitative_test_pairs.csv",
         "macdta/main_warm_kan.py",
         "macdta/model.py",
         "macdta/dataset.py",
@@ -61,59 +59,67 @@ def verify_repository(verbose: bool = True) -> list[str]:
         errors.append(f"expected 379 protein graph files, found {graph_count}")
 
     dataset_path = ROOT / "data" / "davis" / "observations.csv"
-    if dataset_path.exists():
-        rows, splits = count_csv(dataset_path, "split")
-        expected = Counter({"train": 24077, "val": 2985, "test": 2994})
-        if rows != 30056 or splits != expected:
-            errors.append(f"unexpected Davis rows/splits: rows={rows}, splits={dict(splits)}")
+    if not errors:
+        try:
+            import numpy as np
+            import pandas as pd
 
-    cliff_path = ROOT / "data" / "davis" / "cliff_pairs.csv"
-    if cliff_path.exists():
-        rows, splits = count_csv(cliff_path, "pair_split")
-        expected = Counter({"test": 46})
-        if rows != 46 or splits != expected:
-            errors.append(f"unexpected cliff-pair counts: rows={rows}, splits={dict(splits)}")
+            from macdta.validation import validate_pairs
 
-    augmented_path = ROOT / "data" / "davis" / "ranking_pairs.csv"
-    if augmented_path.exists():
-        rows, splits = count_csv(augmented_path, "pair_split")
-        if rows != 647 or splits != Counter({"train": 647}):
-            errors.append(
-                f"unexpected augmented-pair counts: rows={rows}, splits={dict(splits)}"
-            )
-
+            data = dataset_path.parent
+            frame = pd.read_csv(dataset_path)
+            expected = {"train": 24077, "val": 2985, "test": 2994}
+            if frame.split.value_counts(dropna=False).to_dict() != expected:
+                errors.append("Unexpected Davis split counts")
+            config = load_json(ROOT / "configs/mac_dta.json")
+            if "seed" not in config or "arguments" not in config:
+                errors.append("Invalid training configuration")
+            if set(frame.uniprot) != {p.stem for p in graph_dir.glob("*.pt")}:
+                errors.append("Protein graph names differ from observation accessions")
+            if np.load(data / "teacher_predictions.npy", mmap_mode="r").shape != (len(frame),):
+                errors.append("Invalid teacher prediction shape")
+            for name, split in [
+                ("ranking_pairs", "train"),
+                ("quantitative_test_pairs", "test"),
+                ("cliff_pairs", "test"),
+            ]:
+                pairs = pd.read_csv(data / f"{name}.csv")
+                count = {"ranking_pairs": 647, "quantitative_test_pairs": 116, "cliff_pairs": 46}[
+                    name
+                ]
+                if len(pairs) != count:
+                    errors.append(f"Expected {count} rows in {name}")
+                validate_pairs(frame, pairs, split)
+                if split == "train" and len(set(pairs.wt_idx) | set(pairs.mut_idx)) != 866:
+                    errors.append("Expected 866 training pair endpoints")
+        except (ImportError, ValueError, KeyError, AttributeError, OSError) as exc:
+            errors.append(str(exc))
     if verbose:
         status = "OK" if not errors else "FAILED"
         print(f"[repository check] {status}")
-        print("  Davis rows: 30,056 (train 24,077 / val 2,985 / test 2,994)")
-        print("  Evaluation cliff pairs: 46 test pairs")
-        print("  Pairwise training relations: 647")
-        print(f"  Protein graphs: {graph_count}")
         for error in errors:
             print(f"  ERROR: {error}")
     return errors
 
 
 def print_environment() -> None:
-    package_names = {
-        "torch": "torch",
-        "torch-geometric": "torch-geometric",
-        "torch-scatter": "torch-scatter",
-        "rdkit": "rdkit",
-        "numpy": "numpy",
-        "pandas": "pandas",
-        "scikit-learn": "scikit-learn",
-        "scipy": "scipy",
-        "tqdm": "tqdm",
-        "networkx": "networkx",
-    }
+    package_names = (
+        "torch",
+        "torch-geometric",
+        "numpy",
+        "pandas",
+        "scipy",
+        "tqdm",
+        "networkx",
+        "xlrd",
+    )
     print(f"Python: {sys.version.split()[0]} (repository target: 3.10)")
-    for label, distribution in package_names.items():
+    for distribution in package_names:
         try:
             version = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
             version = "NOT INSTALLED"
-        print(f"{label}: {version}")
+        print(f"{distribution}: {version}")
 
 
 def select_device(value: str) -> int:
@@ -181,19 +187,13 @@ def build_command(
         checkpoint = checkpoint.expanduser().resolve()
         if not checkpoint.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
+        destination = (output_dir or checkpoint.parent).expanduser().resolve()
         command.extend(
-            [
-                "--eval_only",
-                "--output_dir",
-                str(checkpoint.parent),
-                "--ckpt_base_name",
-                checkpoint.stem,
-            ]
+            ["--eval_only", "--checkpoint", str(checkpoint), "--output_dir", str(destination)]
         )
     else:
         run_output = output_dir or (ROOT / "outputs" / experiment / f"seed{seed}")
         run_output = run_output.expanduser().resolve()
-        run_output.mkdir(parents=True, exist_ok=True)
         command.extend(["--output_dir", str(run_output)])
 
     return command
@@ -207,21 +207,21 @@ def run_command(command: list[str], dry_run: bool) -> int:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Check, train, or test MAC-DTA."
-    )
+    parser = argparse.ArgumentParser(description="Check, train, or test MAC-DTA.")
     parser.add_argument(
         "--mode",
         choices=["check", "train", "test"],
         default="train",
     )
-    parser.add_argument("--seed", type=int, default=123)
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--device", default="auto", help="auto, cpu, or a visible device index")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--num-workers", type=int, default=None if sys.platform.startswith("linux") else 0)
+    parser.add_argument(
+        "--num-workers", type=int, default=None if sys.platform.startswith("linux") else 0
+    )
     parser.add_argument("--max-train-batches", type=int)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--show-environment", action="store_true")
@@ -236,11 +236,13 @@ def main() -> int:
         return 1 if verify_repository(verbose=True) else 0
 
     config = load_json(MAIN_CONFIG)
+    if args.checkpoint and args.mode != "test":
+        raise ValueError("--checkpoint requires --mode test")
     device = select_device(args.device)
     command = build_command(
         config=config,
         experiment="mac_dta",
-        seed=args.seed,
+        seed=args.seed if args.seed is not None else config["seed"],
         mode=args.mode,
         device=device,
         checkpoint=args.checkpoint,

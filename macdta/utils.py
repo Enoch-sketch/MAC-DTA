@@ -1,11 +1,9 @@
-import numpy as np
-from math import sqrt
-from scipy import stats
-import random
-import torch
 import os
+import random
 
-device = torch.device('cuda:0')
+import numpy as np
+import torch
+from scipy import stats
 
 
 def calculate_metrics_and_return(Y, P):
@@ -20,17 +18,16 @@ def calculate_metrics_and_return(Y, P):
 
 def predicting(model, loader):
     model.eval()
-    total_preds = torch.Tensor()
-    total_labels = torch.Tensor()
-    print('Predicting affinities for {} samples...'.format(len(loader.dataset)))
+    device = next(model.parameters()).device
+    predictions, labels = [], []
+    print(f"Predicting affinities for {len(loader.dataset)} samples...")
     with torch.no_grad():
-        for data in loader:
-            data = [data.to(device) for data in data]
-            data, stru_d, stru_p = data
-            output, _ = model(data, stru_d, stru_p)
-            total_preds = torch.cat((total_preds, output.cpu()), 0)
-            total_labels = torch.cat((total_labels, data.y.view(-1, 1).cpu()), 0)
-    return total_labels.numpy().flatten(), total_preds.numpy().flatten()
+        for batch in loader:
+            data, drug, protein = [item.to(device) for item in batch]
+            output, _ = model(data, drug, protein)
+            predictions.append(output.cpu().flatten())
+            labels.append(data.y.cpu().flatten())
+    return torch.cat(labels).numpy(), torch.cat(predictions).numpy()
 
 
 def get_ci(y, f):
@@ -79,11 +76,12 @@ def seed_torch(seed=123):
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
 
+
 def r_squared_error(y_obs, y_pred):
     y_obs = np.array(y_obs)
     y_pred = np.array(y_pred)
-    y_obs_mean = [np.mean(y_obs) for y in y_obs]
-    y_pred_mean = [np.mean(y_pred) for y in y_pred]
+    y_obs_mean = np.mean(y_obs)
+    y_pred_mean = np.mean(y_pred)
 
     mult = sum((y_pred - y_pred_mean) * (y_obs - y_obs_mean))
     mult = mult * mult
@@ -106,7 +104,7 @@ def squared_error_zero(y_obs, y_pred):
 
     y_obs = np.array(y_obs)
     y_pred = np.array(y_pred)
-    y_obs_mean = [np.mean(y_obs) for y in y_obs]
+    y_obs_mean = np.mean(y_obs)
     upp = sum((y_obs - (k * y_pred)) * (y_obs - (k * y_pred)))
     down = sum((y_obs - y_obs_mean) * (y_obs - y_obs_mean))
 

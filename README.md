@@ -10,13 +10,40 @@
 python main.py && python evaluate_pairs.py
 ```
 
+The default run writes to `outputs/mac_dta/seed123/`. Use the same seed and directory for both commands when overriding the defaults.
+
+```bash
+python main.py --seed 999 --output-dir outputs/run999
+python evaluate_pairs.py --seed 999 --output-dir outputs/run999
+```
+
+For an existing checkpoint, supply its exact path. The prediction filename uses the checkpoint stem. The evaluator validates row order, labels, and seed. It also accepts an explicit CSV path.
+
+```bash
+python main.py --mode test --checkpoint outputs/run999/checkpoint_davis_seed999_mac_dta_s999.pt --output-dir outputs/recheck
+python evaluate_pairs.py --predictions outputs/recheck/checkpoint_davis_seed999_mac_dta_s999_test_predictions.csv --seed 999
+```
+
+New checkpoints store a state dictionary, seed, experiment name and model options. Legacy raw state dictionaries load with strict validation of active weights. For legacy files without a standard filename, pass the original `--seed`. Use the original local radius, gate scale and ablation settings for raw weights. The single graph readout retains the last effective pooling stage from v1. Removing unused layers changes the random initialization sequence for fresh training.
+
+## Checks
+
+```bash
+python main.py --mode check
+python -m unittest discover -v
+```
+
+Checks use the packaged Davis inputs. The CPU tests cover checkpoint migration, gradient connectivity, prediction alignment and pair validation.
+
 ## Case studies
+
+Run the default benchmark first for ABL1. The following commands additionally train the FLT3 model and evaluate both panels. For FLT3 alone, use `python cases/infer_cases.py --gene FLT3` after training FLT3.
 
 ```bash
 python cases/train_flt3.py && python cases/infer_cases.py
 ```
 
-In `outputs/cases/`, `*_pairs.csv` reports predicted WT and mutant pKd and observed and predicted ΔpKd (mutant minus WT) for FLT3 and ABL1. `*_queries.csv` reports predicted pKd and ΔpKd for each inhibitor.
+In `outputs/cases/`, `*_pairs.csv` reports predicted WT and mutant pKd and observed and predicted ΔpKd (mutant minus WT) for FLT3 and ABL1. `*_queries.csv` reports predicted pKd and ΔpKd for each inhibitor. Queries include training or validation observations. The split column identifies these illustrative examples separately from the test panels.
 
 ## Data and training
 
@@ -47,11 +74,8 @@ python curation/pair.py
 - Python==3.10
 - torch==2.7.0
 - torch-geometric==2.7.0
-- torch-scatter==2.1.2
-- rdkit==2024.3.5
 - numpy==1.26.4
 - pandas==1.5.3
-- scikit-learn==1.7.2
 - scipy==1.11.4
 - tqdm==4.67.1
 - networkx==3.1

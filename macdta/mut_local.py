@@ -1,10 +1,11 @@
 """Mutation-centered graph encoding and residual gating."""
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn import Linear, ReLU, Sequential
 from torch_geometric.nn import GINConv
 from torch_geometric.utils import softmax as pyg_softmax
-from torch.nn import Sequential, Linear, ReLU
 
 
 def build_local_mask(edge_index, mut_idx, num_nodes, k_hops=2):
@@ -38,7 +39,7 @@ def build_local_mask(edge_index, mut_idx, num_nodes, k_hops=2):
     for s, d in zip(edge_index[0].tolist(), edge_index[1].tolist()):
         if 0 <= s < num_nodes and 0 <= d < num_nodes:
             adj[s].append(d)
-            adj[d].append(s)   # explicit undirected expansion
+            adj[d].append(s)  # explicit undirected expansion
 
     visited = {mut_idx}
     frontier = [mut_idx]
@@ -71,21 +72,19 @@ def _make_gin_block(in_dim: int, hidden_dim: int):
 
 class MutLocalBranch(nn.Module):
     """Encode the local residue graph with two GIN layers and attention pooling."""
+
     def __init__(self, in_dim=512, hidden_dim=256, out_dim=256):
         super().__init__()
         self.out_dim = out_dim
         self.conv1, self.ln1, self.conv2, self.ln2 = _make_gin_block(in_dim, hidden_dim)
         self.pool_gate = nn.Linear(hidden_dim, 1)
         self.out_proj = nn.Linear(hidden_dim, out_dim)
-        self.no_mut_token = nn.Parameter(torch.zeros(out_dim))
-        nn.init.normal_(self.no_mut_token, std=0.02)
 
     def _pool_local(self, x, edge_index, local_mask, batch, num_graphs, device):
         """Extract local subgraph, run GIN, gated-attention pool. Returns pooled [B, hidden]."""
-        no_mut = self.no_mut_token.unsqueeze(0).expand(num_graphs, -1)
+        no_mut = x.new_zeros(num_graphs, self.out_dim)
         if not local_mask.any():
-            return no_mut, torch.zeros(num_graphs, dtype=torch.bool, device=device)
-
+            return no_mut
         local_idx = local_mask.nonzero(as_tuple=True)[0]
         local_x = x[local_idx]
         local_batch = batch[local_idx]
@@ -119,7 +118,7 @@ class MutLocalBranch(nn.Module):
         has_local[local_batch.unique()] = True
 
         out = torch.where(has_local.unsqueeze(-1), pooled, no_mut)
-        return out, has_local
+        return out
 
     def forward(self, x, edge_index, local_mask, batch, num_graphs):
         """
@@ -134,12 +133,12 @@ class MutLocalBranch(nn.Module):
             [num_graphs, out_dim]  local structural embedding per graph
         """
         device = x.device
-        out, _ = self._pool_local(x, edge_index, local_mask, batch, num_graphs, device)
-        return out
+        return self._pool_local(x, edge_index, local_mask, batch, num_graphs, device)
 
 
 class MutCondGating(nn.Module):
     """Predict bounded residuals for the protein sequence and graph branches."""
+
     def __init__(self, local_dim: int, hidden_dim: int, scale: float = 0.1):
         super().__init__()
         self.fc1 = nn.Linear(local_dim, hidden_dim)
@@ -159,7 +158,7 @@ class MutCondGating(nn.Module):
             delta_seq   : [B, hidden_dim]  per-dim modulation delta for protein_out
             delta_graph : [B, hidden_dim]  per-dim modulation delta for gcn_g_featp
 
-        Applied in main_warm.py as:
+        Applied in network.py as:
             protein_out * (1 + delta_seq  * mut_mask)
             gcn_g_featp * (1 + delta_graph * mut_mask)
         where mut_mask=0 for WT, 1 for mutant → strict identity for WT samples.
