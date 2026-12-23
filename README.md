@@ -20,11 +20,13 @@ python cases/train_flt3.py && python cases/infer_cases.py
 
 ## Data availability
 
-[MAC-DTA v1.0 (commit `ad52395`)](https://github.com/Enoch-sketch/MAC-DTA/tree/ad52395cfe88d926798c32f7327186242b042d69) includes the curated [Davis data](data/davis), [case inputs](data/case_inputs) and analysis scripts.
+The curated Davis dataset is available in [data/davis](data/davis).
 
-- [Observations](data/davis/observations.csv) include compound SMILES, target sequences, exact train/validation/test assignments and source cells from [Davis et al., Supplementary Table 4](https://doi.org/10.1038/nbt.1990). For 9,125 measured Kd values in nM, pKd = 9 − log₁₀(Kd in nM). The 20,931 screen-limit records have `assay_limit=true`, no measured Kd and a benchmark label of 5.
-- [Mutation annotations](data/davis/mutation_info.csv) identify substitutions. Each [WT–mutant pair](data/davis/matched_pairs.csv) has a `pair_id` linking `wt_idx` and `mut_idx` to observation row IDs.
-- Model predictions are written to `outputs/`. Case tables distinguish observed and predicted ΔpKd (mutant minus WT). Individual queries include training and validation examples.
+- [observations.csv](data/davis/observations.csv) — Compound SMILES, target sequences, measured affinities (nM), assay-limit flags, data splits and experimental provenance.
+- [mutation_info.csv](data/davis/mutation_info.csv) — Mutation annotations.
+- [matched_pairs.csv](data/davis/matched_pairs.csv) — WT–mutant pair identifiers.
+
+Model predictions are saved separately in `outputs/`.
 
 ## Curation and pairing
 
@@ -37,16 +39,12 @@ python curation/pair.py
 
 ## Model configurations
 
-[Benchmark settings](configs/mac_dta.json) also apply to ABL1. [FLT3 training](cases/train_flt3.py) uses a separate configuration. Distillation uses `teacher_predictions.npy` in observation order and excludes the 866 endpoints of 647 training pairs.
+Model configurations are provided in [mac_dta.json](configs/mac_dta.json) and [train_flt3.py](cases/train_flt3.py).
 
 <details>
-<summary>PMHGT teacher, holdouts and ablations</summary>
+<summary>Teacher model training details</summary>
 
-**Teacher.** Train PMHGT on the training split with 75 drug-node features, MSE, Adam, batch size 128 and cosine annealing (1e−4 to 1e−5, T_max = 20). Train for up to 200 epochs with early stopping (patience 30) and select the checkpoint with the lowest validation MSE.
-
-**Holdouts.** Refit both models for each split and average metrics equally across held-out entities or folds.
-
-**Ablations.** On the same split, remove one component at a time or replace KAN with an MLP, retrain and compare with the full model. The pointwise baseline keeps the same encoders and KAN head, disables mutation indicators and the local branch, and trains on MSE alone.
+PMHGT was trained using 75 drug-node features, MSE loss, Adam, batch size 128, and cosine annealing (1e−4 to 1e−5, T_max = 20) for up to 200 epochs with early stopping (patience 30). The checkpoint with the lowest validation MSE was selected.
 
 </details>
 
