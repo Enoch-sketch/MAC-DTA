@@ -65,7 +65,7 @@ def get_ci(y, f):
     return float(ci)
 
 
-def seed_torch(seed=123):
+def seed_torch(seed):
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)

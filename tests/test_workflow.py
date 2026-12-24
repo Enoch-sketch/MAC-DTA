@@ -21,56 +21,32 @@ sys.path.insert(0, str(ROOT / "macdta"))
 from checkpoint import read_checkpoint, save_checkpoint
 from cliff_eval import evaluate_cliff
 from dataset import DTADataset
-from main_warm_kan import PairBatchIterator
+import main_warm_kan as training
 from network import PMHGT
 from validation import validate_pairs
 
 
 class EvaluationTests(unittest.TestCase):
-    def test_requested_seed_and_output(self):
+    def test_training_and_evaluation_share_output(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "checkpoint_davis_seed999_mac_dta_s999_test_predictions.csv"
+            argv = ["main.py", "--device", "cpu", "--output-dir", tmp]
+            with patch.object(sys, "argv", argv), patch.object(main, "run_command") as run:
+                main.main()
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--output_dir") + 1], str(Path(tmp).resolve()))
+            with patch.object(sys, "argv", cmd[2:]):
+                args = training.parse_args()
+            self.assertEqual(args.run, "mac_dta")
+            path = Path(tmp) / "checkpoint_davis_seed123_mac_dta_s123_test_predictions.csv"
             with (
-                patch.object(
-                    sys, "argv", ["evaluate_pairs.py", "--output-dir", tmp, "--seed", "999"]
-                ),
+                patch.object(sys, "argv", ["evaluate_pairs.py", "--output-dir", tmp]),
                 patch.object(
                     evaluate_pairs, "read_predictions", side_effect=FileNotFoundError
                 ) as read,
+                self.assertRaises(FileNotFoundError),
             ):
-                with self.assertRaises(FileNotFoundError):
-                    evaluate_pairs.main()
-            self.assertEqual(read.call_args.args[1:], (path, 999))
-
-    def test_config_seed_and_checkpoint_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ck = Path(tmp) / "custom.pth"
-            ck.touch()
-            out = Path(tmp) / "results"
-            argv = [
-                "main.py",
-                "--mode",
-                "test",
-                "--checkpoint",
-                str(ck),
-                "--output-dir",
-                str(out),
-                "--device",
-                "cpu",
-            ]
-            with (
-                patch.object(sys, "argv", argv),
-                patch.object(main, "load_json", return_value={"seed": 777}),
-                patch.object(main, "run_command") as run,
-            ):
-                main.main()
-            cmd = run.call_args.args[0]
-            for key, val in [
-                ("--seed", "777"),
-                ("--checkpoint", str(ck.resolve())),
-                ("--output_dir", str(out.resolve())),
-            ]:
-                self.assertEqual(cmd[cmd.index(key) + 1], val)
+                evaluate_pairs.main()
+            self.assertEqual(read.call_args.args[1], path)
 
     def test_reject_wrong_seed_and_row(self):
         frame = pd.DataFrame(
@@ -84,12 +60,12 @@ class EvaluationTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "pred.csv"
-            frame.assign(seed=123, prediction=6.0).to_csv(path, index=False)
+            frame.assign(seed=999, prediction=6.0).to_csv(path, index=False)
             with self.assertRaisesRegex(ValueError, "seed"):
-                evaluate_pairs.read_predictions(frame, path, 999)
-            frame.assign(seed=999, prediction=6.0, row_id=1).to_csv(path, index=False)
+                evaluate_pairs.read_predictions(frame, path)
+            frame.assign(seed=123, prediction=6.0, row_id=1).to_csv(path, index=False)
             with self.assertRaisesRegex(ValueError, "row_id"):
-                evaluate_pairs.read_predictions(frame, path, 999)
+                evaluate_pairs.read_predictions(frame, path)
 
     def test_pair_bounds_and_split(self):
         frame = pd.DataFrame(dict(row_id=[0, 1], split=["train", "test"], affinity=[5.0, 6.0]))
@@ -126,12 +102,13 @@ class EvaluationTests(unittest.TestCase):
 
     def test_weight_cap(self):
         class Pairs:
-            pairs = pd.read_csv(ROOT / "data/davis/ranking_pairs.csv")
+            pairs = pd.DataFrame({"pair_base_weight": [1, 1, 1, 20]})
 
             def __len__(self):
                 return len(self.pairs)
 
-        weights = PairBatchIterator(Pairs(), reweight_alpha=1, weight_cap=2).pair_weights
+        weights = training.PairBatchIterator(Pairs(), weight_cap=2).pair_weights
+        np.testing.assert_allclose(weights, [2 / 3, 2 / 3, 2 / 3, 2])
         self.assertLessEqual(weights.max(), 2)
         self.assertAlmostEqual(float(weights.mean()), 1, places=6)
 
@@ -156,21 +133,43 @@ class ModelTests(unittest.TestCase):
     def test_new_checkpoint_preserves_inference_settings(self):
         from argparse import Namespace
 
-        options = dict(
-            no_local_branch=False,
-            no_seq_mut_inject=True,
-            no_graph_mut_inject=False,
-            residual_gate_scale=1.0,
-            local_k_hops=3,
-        )
-        args = Namespace(seed=999, exp_name="experiment", **options)
-        model = PMHGT(seq_mut_inject=False, residual_gate_scale=1.0)
+        options = dict(residual_gate_scale=1.0, local_k_hops=2)
+        args = Namespace(run="flt3", **options)
+        model = PMHGT(residual_gate_scale=1.0)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "renamed.pth"
-            save_checkpoint(path, model, args)
+            save_checkpoint(path, model, args, seed=123)
             state, info = read_checkpoint(path)
-        self.assertEqual(info, dict(seed=999, exp_name="experiment", model_options=options))
+            saved = torch.load(path, weights_only=True)
+            self.assertEqual(set(saved), {"state_dict", "seed", "exp_name", "model_options"})
+        self.assertEqual(info, dict(seed=123, exp_name="flt3_s123", model_options=options))
         model.load_state_dict(state)
+
+    def test_best_epoch_uses_only_the_current_run(self):
+        from types import SimpleNamespace
+
+        data = ROOT / "data/davis"
+        dataset = SimpleNamespace(frame=pd.read_csv(data / "observations.csv"))
+        with patch.object(sys, "argv", ["train", "--epochs", "2"]):
+            args = training.parse_args()
+        model = PMHGT()
+        snapshots = []
+
+        def validate(current, _loader):
+            snapshots.append(current.kan_head.kan.base_weight.detach().clone())
+            return np.zeros(1), np.array([len(snapshots)])
+
+        with (
+            patch.object(training, "predicting", side_effect=validate),
+            patch.object(torch, "load", side_effect=AssertionError("Unexpected weights read")),
+            redirect_stdout(io.StringIO()),
+        ):
+            best = training.train(
+                args, model, dataset, "cpu", data / "ranking_pairs.csv", [self.batch], []
+            )
+        self.assertEqual(best, 1)
+        self.assertFalse(torch.equal(*snapshots))
+        torch.testing.assert_close(model.kan_head.kan.base_weight, snapshots[0], rtol=0, atol=0)
 
     def test_legacy_loading_and_strictness(self):
         model = PMHGT(n_heads=4).eval()

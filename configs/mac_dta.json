@@ -1,9 +1,7 @@
 {
   "name": "MAC-DTA full model",
   "description": "Final KAN-head model with mutation indicators, local branch, KD Guard and weighted pairwise ranking.",
-  "seed": 123,
   "arguments": {
-    "dataset": "davis",
     "csv_path": "data/davis/observations.csv",
     "lr": 0.0001,
     "epochs": 180,
@@ -20,11 +18,7 @@
     "residual_gate_scale": 0.1,
     "teacher_pred_file": "data/davis/teacher_predictions.npy",
     "kd_lambda": 1.0,
-    "kd_noncliff_only": true,
     "train_pair_csv": "data/davis/ranking_pairs.csv",
-    "eval_pair_csv": "data/davis/cliff_pairs.csv",
-    "pair_sampling": "uniform",
-    "save_test_predictions": true
-  },
-  "flags": []
+    "eval_pair_csv": "data/davis/cliff_pairs.csv"
+  }
 }

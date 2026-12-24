@@ -126,20 +126,11 @@ class KANHead(nn.Module):
 
 # PMHGT with local branch
 class PMHGT(nn.Module):
-    def __init__(
-        self,
-        n_heads=8,
-        use_local_branch=True,
-        seq_mut_inject=True,
-        graph_mut_inject=True,
-        residual_gate_scale=0.1,
-    ):
+    def __init__(self, n_heads=8, *, residual_gate_scale=0.1):
         super().__init__()
         embedding_dim, lstm_dim, hidden_dim, dropout_rate = 256, 128, 256, 0.2
         self.dropout = nn.Dropout(dropout_rate)
         self.relu = nn.ReLU()
-        self.seq_mut_inject = seq_mut_inject
-        self.graph_mut_inject = graph_mut_inject
 
         # SMILES
         self.smiles_embed = nn.Embedding(46, 256, padding_idx=0)
@@ -178,13 +169,11 @@ class PMHGT(nn.Module):
         self.can_layer_emb = CAN_Layer(hidden_dim=hidden_dim)
 
         # mutation-center local branch + residual correction
-        self.use_local_branch = use_local_branch
         fusion_dim = hidden_dim * 4
-        if use_local_branch:
-            self.mut_local = MutLocalBranch(in_dim=512, hidden_dim=hidden_dim, out_dim=hidden_dim)
-            self.mut_gating = MutCondGating(
-                local_dim=hidden_dim, hidden_dim=hidden_dim, scale=residual_gate_scale
-            )
+        self.mut_local = MutLocalBranch(in_dim=512, hidden_dim=hidden_dim, out_dim=hidden_dim)
+        self.mut_gating = MutCondGating(
+            local_dim=hidden_dim, hidden_dim=hidden_dim, scale=residual_gate_scale
+        )
 
         self.fusion_graph_seq = nn.Linear(fusion_dim, hidden_dim * 2)
         self.pwff_1 = nn.Linear(fusion_dim, fusion_dim)
@@ -208,9 +197,8 @@ class PMHGT(nn.Module):
         smiles_emb = self.enhance1(smiles_emb)
 
         protein_emb = self.protein_embed(protein)
-        if self.seq_mut_inject and hasattr(data, "mut_flag_seq"):
-            mut_flag_seq = data.mut_flag_seq.view(batchsize, -1)
-            protein_emb = protein_emb + self.mut_seq_embed(mut_flag_seq)
+        mut_flag_seq = data.mut_flag_seq.view(batchsize, -1)
+        protein_emb = protein_emb + self.mut_seq_embed(mut_flag_seq)
         protein_emb = self.protein_input_fc(protein_emb)
         protein_emb = self.enhance2(protein_emb)
 
@@ -228,39 +216,28 @@ class PMHGT(nn.Module):
         # graph branches
         x_aa = self.proj_aa(self.one_hot_embed(stu_p.native_x.long()))
         x_esm = self.proj_esm(stu_p.x.float())
-        if self.graph_mut_inject:
-            x_mut = self.mut_embed(stu_p.mut_flag.long())
-        else:
-            x_mut = torch.zeros(x_aa.size(0), x_aa.size(-1), device=x_aa.device)
+        x_mut = self.mut_embed(stu_p.mut_flag.long())
         x_prot = F.relu(x_aa + x_esm + x_mut)
 
         gcn_g_featp = self.gcn_p(x_prot, stu_p)
 
         # Apply mutation-conditioned gating only to mutant samples.
-        if self.use_local_branch:
-            if hasattr(stu_p, "local_mask"):
-                local_emb = pool_centers_mean(
-                    self.mut_local, x_prot, stu_p, batchsize, build_local_mask
-                )
-                # Determine which graphs in this batch actually have a mutant
-                # k-hop neighbourhood (local_mask has at least one True node).
-                graph_has_local = torch.zeros(batchsize, dtype=torch.bool, device=x_prot.device)
-                if stu_p.local_mask.any():
-                    mutant_graph_ids = stu_p.batch[stu_p.local_mask].unique()
-                    graph_has_local[mutant_graph_ids] = True
-            else:
-                local_emb = x_prot.new_zeros(batchsize, self.mut_local.out_dim)
-                graph_has_local = torch.zeros(batchsize, dtype=torch.bool, device=x_prot.device)
+        local_emb = pool_centers_mean(self.mut_local, x_prot, stu_p, batchsize, build_local_mask)
+        # Determine which graphs in this batch actually have a mutant
+        # k-hop neighbourhood (local_mask has at least one True node).
+        graph_has_local = torch.zeros(batchsize, dtype=torch.bool, device=x_prot.device)
+        if stu_p.local_mask.any():
+            mutant_graph_ids = stu_p.batch[stu_p.local_mask].unique()
+            graph_has_local[mutant_graph_ids] = True
+        delta_seq, delta_graph = self.mut_gating(local_emb)
 
-            delta_seq, delta_graph = self.mut_gating(local_emb)
+        # mask: [B, 1] float, 1.0 for mutant, 0.0 for WT.
+        mut_mask = graph_has_local.float().unsqueeze(-1)  # [B, 1]
+        masked_delta_seq = delta_seq * mut_mask
+        masked_delta_graph = delta_graph * mut_mask
 
-            # mask: [B, 1] float, 1.0 for mutant, 0.0 for WT.
-            mut_mask = graph_has_local.float().unsqueeze(-1)  # [B, 1]
-            masked_delta_seq = delta_seq * mut_mask
-            masked_delta_graph = delta_graph * mut_mask
-
-            protein_out = protein_out * (1.0 + masked_delta_seq)
-            gcn_g_featp = gcn_g_featp * (1.0 + masked_delta_graph)
+        protein_out = protein_out * (1.0 + masked_delta_seq)
+        gcn_g_featp = gcn_g_featp * (1.0 + masked_delta_graph)
 
         xd = self.proj_uni(stu_d.x.float())
         gcn_g_featd = self.gcn_d(xd, stu_d)

@@ -11,19 +11,18 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import torch
 import torch.nn.functional as F
-from checkpoint import read_checkpoint, save_checkpoint
+from checkpoint import save_checkpoint
 from cliff_eval import evaluate_cliff
 from cliff_loss import CliffPairDataset
 from dataset import DTADataset
 from network import PMHGT
+from settings import ROOT, SEED, model_stem, run_dir
 from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 from utils import calculate_metrics_and_return, get_mse, predicting, seed_torch
 
-ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = Path(os.environ.get("MAC_DTA_DATA_ROOT", ROOT / "data/davis"))
 
 
@@ -31,7 +30,6 @@ def parse_args():
     parser = ArgumentParser(description="MAC-DTA training and evaluation")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--epochs", type=int, default=180)
-    parser.add_argument("--seed", type=int, default=123)
     parser.add_argument(
         "--cuda_device",
         type=int,
@@ -49,9 +47,7 @@ def parse_args():
         "environments that do not permit multiprocessing IPC. "
         "Validation/test use at most half this value.",
     )
-    parser.add_argument("--dataset", type=str, default="davis", choices=["davis"])
-    parser.add_argument("--exp_name", type=str, default="mutlocal_v1")
-    parser.add_argument("--no_cliff_loss", action="store_true", default=False)
+    parser.add_argument("--run", choices=["mac_dta", "flt3"], default="mac_dta")
     parser.add_argument("--cliff_lambda", type=float, default=0.1)
     parser.add_argument("--cliff_margin", type=float, default=0.84)
     parser.add_argument("--cliff_batch_size", type=int, default=16)
@@ -64,37 +60,11 @@ def parse_args():
     )
     parser.add_argument("--cliff_freq", type=int, default=10)
     parser.add_argument("--patience", type=int, default=30)
-    parser.add_argument("--eval_only", action="store_true", default=False)
-    parser.add_argument(
-        "--save_test_predictions",
-        action="store_true",
-        default=False,
-        help="Save per-sample test predictions to CSV for downstream analysis",
-    )
-    # mutation local branch
-    parser.add_argument(
-        "--no_local_branch",
-        action="store_true",
-        default=False,
-        help="Disable mutation-center local branch AND conditioned gating (ablation)",
-    )
     parser.add_argument(
         "--local_k_hops",
         type=int,
         default=2,
         help="Neighborhood radius for local branch BFS (default 2)",
-    )
-    parser.add_argument(
-        "--no_seq_mut_inject",
-        action="store_true",
-        default=False,
-        help="Disable sequence mutation indicators.",
-    )
-    parser.add_argument(
-        "--no_graph_mut_inject",
-        action="store_true",
-        default=False,
-        help="Disable graph mutation indicators.",
     )
     parser.add_argument(
         "--residual_gate_scale",
@@ -121,12 +91,6 @@ def parse_args():
         "Only active when --teacher_pred_file is set.",
     )
     parser.add_argument(
-        "--kd_noncliff_only",
-        action="store_true",
-        default=False,
-        help="Exclude training pair endpoints from distillation.",
-    )
-    parser.add_argument(
         "--train_pair_csv",
         type=str,
         default=None,
@@ -142,80 +106,19 @@ def parse_args():
         "Defaults to DATA_ROOT/cliff_pairs.csv so evaluation protocol stays fixed.",
     )
     parser.add_argument(
-        "--pair_sampling",
-        type=str,
-        default="uniform",
-        choices=["uniform", "gene_balanced", "hybrid"],
-        help="Sampling strategy for cliff pair batches. "
-        '"gene_balanced" samples genes uniformly before drawing pairs; '
-        '"hybrid" mixes uniform and gene-balanced sampling.',
-    )
-    parser.add_argument(
-        "--gene_balance_ratio",
-        type=float,
-        default=0.5,
-        help="Only used when pair_sampling=hybrid. Probability of drawing "
-        "a pair from gene-balanced sampling instead of uniform sampling.",
-    )
-    parser.add_argument(
-        "--pair_reweight_alpha",
-        type=float,
-        default=0.0,
-        help="Inverse-frequency reweighting strength for ranking loss. "
-        "0=uniform weights, 0.5=inverse-sqrt frequency, 1.0=inverse frequency.",
-    )
-    parser.add_argument(
         "--pair_weight_cap",
         type=float,
         default=2.0,
-        help="Maximum per-pair weight after normalization. "
-        "Used to avoid over-amplifying ultra-rare genes.",
-    )
-    parser.add_argument(
-        "--pair_density_weighting",
-        type=str,
-        default="none",
-        choices=["none", "abs_delta", "signed_delta"],
-        help="Density-aware weighting for continuous cliff magnitude. "
-        '"abs_delta" reweights rare |delta_affinity| ranges; '
-        '"signed_delta" reweights rare signed delta ranges.',
-    )
-    parser.add_argument(
-        "--pair_density_alpha",
-        type=float,
-        default=0.0,
-        help="Strength of density-aware weighting on pair loss. "
-        "0=disabled; larger values emphasize rarer delta ranges.",
-    )
-    parser.add_argument(
-        "--pair_density_bins",
-        type=int,
-        default=6,
-        help="Number of histogram bins used for density-aware pair weighting.",
+        help="Maximum per-pair weight after normalization.",
     )
     parser.add_argument(
         "--output_dir",
         type=str,
-        default="./outputs/mac_dta",
+        default=None,
         help="Directory for checkpoints, logs, predictions, and results.",
     )
     parser.add_argument(
-        "--ckpt_base_name",
-        type=str,
-        default=None,
-        help="Optional checkpoint base filename. If omitted, uses "
-        "checkpoint_<dataset>_seed<seed>_<exp_name>.",
-    )
-    parser.add_argument(
         "--csv_path", type=str, default=None, help="Optional explicit CSV path with split column."
-    )
-    parser.add_argument(
-        "--trainable_modules",
-        type=str,
-        default="all",
-        help="Comma-separated module prefixes to train, e.g. "
-        '"mut_local,mut_gating,fusion_graph_seq,kan_head". '
-        'Use "all" to train full model.',
     )
     parser.add_argument(
         "--max_train_batches",
@@ -223,79 +126,30 @@ def parse_args():
         default=-1,
         help="If >0, limit number of train mini-batches per epoch for short runs.",
     )
-    parser.add_argument("--checkpoint", type=Path, help="Exact file to evaluate")
-    args = parser.parse_args()
-    if args.checkpoint and not args.eval_only:
-        parser.error("--checkpoint requires --eval_only")
-    return args
+    return parser.parse_args()
 
 
 class PairBatchIterator:
-    """Iterator for cliff pairs with optional gene-balanced sampling and reweighting."""
+    """Draw shuffled pairs with mean-one, capped weights."""
 
-    def __init__(
-        self,
-        cliff_dataset,
-        batch_size=16,
-        sampling="uniform",
-        reweight_alpha=0.0,
-        seed=123,
-        gene_balance_ratio=0.5,
-        weight_cap=2.0,
-        density_weighting="none",
-        density_alpha=0.0,
-        density_bins=6,
-    ):
+    def __init__(self, cliff_dataset, batch_size=16, weight_cap=2.0):
         self.dataset = cliff_dataset
         self.batch_size = batch_size
-        self.sampling = sampling
-        self.gene_balance_ratio = gene_balance_ratio
-        self.rng = np.random.default_rng(seed)
+        self.rng = np.random.default_rng(SEED)
         self.indices = np.arange(len(self.dataset))
         self.pos = 0
 
-        pairs_df = self.dataset.pairs.copy()
-        if "base_gene" in pairs_df.columns:
-            pair_genes = pairs_df["base_gene"].fillna("UNK").astype(str)
-        else:
-            pair_genes = pd.Series(["ALL"] * len(pairs_df))
-        self.pair_genes = pair_genes.to_numpy()
-        self.genes = sorted(pd.unique(self.pair_genes).tolist())
-        self.gene_to_indices = {
-            gene: np.flatnonzero(self.pair_genes == gene) for gene in self.genes
-        }
-        gene_counts = pd.Series(self.pair_genes).value_counts().to_dict()
-        if reweight_alpha > 0:
-            gene_weights = np.array(
-                [(1.0 / (gene_counts[g] ** reweight_alpha)) for g in self.pair_genes],
-                dtype=np.float32,
-            )
-            gene_weights /= gene_weights.mean()
-        else:
-            gene_weights = np.ones(len(self.pair_genes), dtype=np.float32)
-
-        if density_alpha > 0 and density_weighting != "none":
-            delta = (pairs_df.mut_affinity - pairs_df.wt_affinity).to_numpy(dtype=float)
-            density_values = np.abs(delta) if density_weighting == "abs_delta" else delta
-            hist_counts, bin_edges = np.histogram(density_values, bins=max(2, density_bins))
-            hist_counts = np.maximum(hist_counts, 1)
-            bin_ids = np.clip(
-                np.digitize(density_values, bin_edges[1:-1], right=False), 0, len(hist_counts) - 1
-            )
-            density_weights = np.array(
-                [(1.0 / (hist_counts[b] ** density_alpha)) for b in bin_ids], dtype=np.float32
-            )
-            density_weights /= density_weights.mean()
-        else:
-            density_weights = np.ones(len(self.pair_genes), dtype=np.float32)
-
-        raw_weights = gene_weights * density_weights
-        if "pair_base_weight" in pairs_df.columns:
-            base_weights = pairs_df["pair_base_weight"].astype(float).to_numpy(dtype=np.float32)
-            if base_weights.mean() > 0:
-                base_weights = base_weights / base_weights.mean()
-                raw_weights = raw_weights * base_weights
-        raw_weights /= raw_weights.mean()
+        pairs = self.dataset.pairs
+        raw_weights = np.ones(len(pairs), dtype=np.float32)
+        if "pair_base_weight" in pairs:
+            raw_weights = pairs["pair_base_weight"].to_numpy(dtype=np.float32, copy=True)
+            if (
+                not np.isfinite(raw_weights).all()
+                or (raw_weights < 0).any()
+                or not raw_weights.any()
+            ):
+                raise ValueError("Invalid pair weights")
+            raw_weights /= raw_weights.mean()
         if 0 < weight_cap < 1:
             raise ValueError("A mean-one weight cap must be at least one")
         if weight_cap == 1:
@@ -314,38 +168,12 @@ class PairBatchIterator:
 
         self.rng.shuffle(self.indices)
 
-    def _sample_gene_balanced(self):
-        if len(self.genes) <= 1:
-            return None
-        chosen_genes = self.rng.choice(self.genes, size=self.batch_size, replace=True)
-        return np.array(
-            [self.rng.choice(self.gene_to_indices[gene]) for gene in chosen_genes], dtype=np.int64
-        )
-
-    def _sample_uniform(self):
+    def get_batch(self):
         if self.pos + self.batch_size > len(self.indices):
             self.rng.shuffle(self.indices)
             self.pos = 0
         batch_indices = self.indices[self.pos : self.pos + self.batch_size]
         self.pos += self.batch_size
-        return batch_indices.astype(np.int64)
-
-    def _sample_indices(self):
-        if self.sampling == "gene_balanced":
-            batch_indices = self._sample_gene_balanced()
-            if batch_indices is not None:
-                return batch_indices
-
-        if self.sampling == "hybrid":
-            if self.rng.random() < self.gene_balance_ratio:
-                batch_indices = self._sample_gene_balanced()
-                if batch_indices is not None:
-                    return batch_indices
-
-        return self._sample_uniform()
-
-    def get_batch(self):
-        batch_indices = self._sample_indices()
         items = [self.dataset[int(i)] for i in batch_indices]
 
         from torch_geometric.data import Batch
@@ -369,7 +197,7 @@ class PairBatchIterator:
 
 
 def weighted_cliff_ranking_loss(model, cliff_batch, device, margin=0.5):
-    """MarginRankingLoss with optional inverse-frequency pair weights."""
+    """Compute the weighted pairwise margin ranking loss."""
     wt_data, wt_drug, wt_prot, mut_data, mut_drug, mut_prot, signs, pair_weights = cliff_batch
 
     wt_data = wt_data.to(device)
@@ -389,34 +217,20 @@ def weighted_cliff_ranking_loss(model, cliff_batch, device, margin=0.5):
     return (pair_losses * pair_weights).mean()
 
 
-def apply_trainable_modules(model_obj, module_text: str):
-    if module_text.strip().lower() == "all":
-        return
-    prefixes = tuple(p.strip() for p in module_text.split(",") if p.strip())
-    names = dict(model_obj.named_parameters())
-    if not prefixes or any(not any(n.startswith(p) for n in names) for p in prefixes):
-        raise ValueError(f"Unmatched module prefix in {module_text!r}")
-    for name, param in names.items():
-        param.requires_grad_(name.startswith(prefixes))
-
-
-def train(args, model, dataset, device, model_file_name, train_pair_csv, train_loader, val_loader):
+def train(args, model, dataset, device, train_pair_csv, train_loader, val_loader):
     dataset_df = dataset.frame
-    apply_trainable_modules(model, args.trainable_modules)
-    optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=args.lr)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, args.epochs, eta_min=1e-5, last_epoch=-1
     )
 
     best_mse = float("inf")
     best_epoch = -1
+    best_state = None
     no_improve_count = 0
 
-    pairs = None
-    if args.use_cliff_loss or (args.teacher_pred_file and args.kd_noncliff_only):
-        pairs = CliffPairDataset(train_pair_csv, dataset, split="train")
+    pairs = CliffPairDataset(train_pair_csv, dataset, split="train")
     teacher_preds_tensor = None
-    is_cliff_sample_tensor = None
     if args.teacher_pred_file:
         values = np.load(args.teacher_pred_file)
         if values.shape != (len(dataset_df),) or not np.array_equal(
@@ -424,37 +238,13 @@ def train(args, model, dataset, device, model_file_name, train_pair_csv, train_l
         ):
             raise ValueError("Expected one teacher value per observation in row_id order")
         teacher_preds_tensor = torch.tensor(values, dtype=torch.float32)
-        if args.kd_noncliff_only:
-            is_cliff_sample_tensor = torch.zeros(len(dataset_df), dtype=torch.bool)
-            endpoints = pairs.pairs[["wt_idx", "mut_idx"]].to_numpy().ravel()
-            is_cliff_sample_tensor[endpoints] = True
-            print(f"KD excluded endpoints: {is_cliff_sample_tensor.sum().item()}")
-    cliff_iter = None
-    if args.use_cliff_loss:
-        cliff_iter = PairBatchIterator(
-            pairs,
-            batch_size=args.cliff_batch_size,
-            sampling=args.pair_sampling,
-            reweight_alpha=args.pair_reweight_alpha,
-            seed=args.seed,
-            gene_balance_ratio=args.gene_balance_ratio,
-            weight_cap=args.pair_weight_cap,
-            density_weighting=args.pair_density_weighting,
-            density_alpha=args.pair_density_alpha,
-            density_bins=args.pair_density_bins,
-        )
-        print(
-            f"Cliff loss enabled: {len(pairs)} train pairs, "
-            f"lambda={args.cliff_lambda}, margin={args.cliff_margin}, "
-            f"warmup={args.cliff_warmup_epochs} epochs, "
-            f"pair_sampling={args.pair_sampling}, "
-            f"gene_balance_ratio={args.gene_balance_ratio}, "
-            f"pair_reweight_alpha={args.pair_reweight_alpha}, "
-            f"pair_weight_cap={args.pair_weight_cap}, "
-            f"pair_density_weighting={args.pair_density_weighting}, "
-            f"pair_density_alpha={args.pair_density_alpha}, "
-            f"pair_density_bins={args.pair_density_bins}"
-        )
+        is_cliff_sample_tensor = torch.zeros(len(dataset_df), dtype=torch.bool)
+        endpoints = pairs.pairs[["wt_idx", "mut_idx"]].to_numpy().ravel()
+        is_cliff_sample_tensor[endpoints] = True
+        print(f"KD excluded endpoints: {is_cliff_sample_tensor.sum().item()}")
+        teacher_preds_tensor[is_cliff_sample_tensor] = torch.nan
+
+    cliff_iter = PairBatchIterator(pairs, args.cliff_batch_size, args.pair_weight_cap)
 
     def train_one_epoch(epoch):
         model.train()
@@ -464,7 +254,7 @@ def train(args, model, dataset, device, model_file_name, train_pair_csv, train_l
         total_kd_valid_samples = 0  # number of samples that actually enter KD loss
         total_cliff_loss = 0
 
-        use_cliff = cliff_iter is not None and epoch >= args.cliff_warmup_epochs
+        use_cliff = epoch >= args.cliff_warmup_epochs
         if use_cliff and args.cliff_rampup_epochs > 0:
             ramp_progress = min(1.0, (epoch - args.cliff_warmup_epochs) / args.cliff_rampup_epochs)
             cur_lambda = args.cliff_lambda * ramp_progress
@@ -492,7 +282,7 @@ def train(args, model, dataset, device, model_file_name, train_pair_csv, train_l
 
             loss = mse_loss
 
-            if hasattr(stru_p, "local_mask") and stru_p.local_mask.any():
+            if stru_p.local_mask.any():
                 mutant_graph_ids = stru_p.batch[stru_p.local_mask].unique()
                 total_mutant_samples += len(mutant_graph_ids)
             total_samples += len(data_batch.sm)
@@ -503,10 +293,6 @@ def train(args, model, dataset, device, model_file_name, train_pair_csv, train_l
                 teacher_targets = teacher_preds_tensor[batch_indices].to(device)
 
                 valid_mask = torch.isfinite(teacher_targets)
-
-                if args.kd_noncliff_only and is_cliff_sample_tensor is not None:
-                    noncliff_mask = ~is_cliff_sample_tensor[batch_indices].to(device)
-                    valid_mask = valid_mask & noncliff_mask
 
                 if valid_mask.any():
                     kd_loss = F.mse_loss(
@@ -564,7 +350,7 @@ def train(args, model, dataset, device, model_file_name, train_pair_csv, train_l
             best_mse = val1
             best_epoch = epoch + 1
             no_improve_count = 0
-            save_checkpoint(model_file_name, model, args)
+            best_state = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
             print(f"Validation MSE improved at epoch {best_epoch}: {best_mse:.4f}")
         else:
             no_improve_count += 1
@@ -583,28 +369,18 @@ def train(args, model, dataset, device, model_file_name, train_pair_csv, train_l
             )
             break
 
-    if best_epoch < 1:
-        raise RuntimeError("Training did not produce a valid checkpoint")
+    if best_state is None:
+        raise RuntimeError("Training did not produce a valid model")
+    model.load_state_dict(best_state)
     return best_epoch
 
 
 def main():
     args = parse_args()
-    output_dir = Path(args.output_dir)
+    output_dir = Path(args.output_dir) if args.output_dir else run_dir(args.run)
     output_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_name = args.ckpt_base_name or f"checkpoint_{args.dataset}_seed{args.seed}_{args.exp_name}"
-    model_file_name = args.checkpoint or (output_dir / f"{ckpt_name}.pt")
-    if args.eval_only:
-        ckpt_name = model_file_name.stem
-        state, info = read_checkpoint(model_file_name)
-        if "seed" in info and args.seed != info["seed"]:
-            print(f"Using checkpoint seed {info['seed']} instead of requested seed {args.seed}")
-        args.seed = info.get("seed", args.seed)
-        args.exp_name = info.get("exp_name", args.exp_name)
-        for key, value in info["model_options"].items():
-            setattr(args, key, value)
-    args.use_cliff_loss = not args.no_cliff_loss
-    args.use_local_branch = not args.no_local_branch
+    ckpt_name = model_stem(args.run)
+    model_file_name = output_dir / f"{ckpt_name}.pt"
 
     if args.cuda_device < 0:
         device = torch.device("cpu")
@@ -612,20 +388,15 @@ def main():
         device = torch.device(f"cuda:{args.cuda_device}")
     else:
         raise RuntimeError("CUDA is not available but --cuda_device >= 0 was given.")
-    seed = args.seed
+    seed = SEED
     seed_torch(seed)
     print(f"Seed: {seed}, device: {device}")
     dataset = DTADataset(
         args.csv_path or DATA_ROOT / "observations.csv",
         DATA_ROOT,
-        args.local_k_hops if args.use_local_branch else None,
+        args.local_k_hops,
     )
-    model = PMHGT(
-        use_local_branch=args.use_local_branch,
-        seq_mut_inject=not args.no_seq_mut_inject,
-        graph_mut_inject=not args.no_graph_mut_inject,
-        residual_gate_scale=args.residual_gate_scale,
-    ).to(device)
+    model = PMHGT(residual_gate_scale=args.residual_gate_scale).to(device)
     print(f"Total parameters: {sum(p.numel() for p in model.parameters()):,}")
     dataset_df = dataset.frame
     test_indices = dataset_df.index[dataset_df.split.eq("test")].tolist()
@@ -643,20 +414,17 @@ def main():
             persistent_workers=workers > 0,
         )
 
-    if not args.eval_only:
-        best_epoch = train(
-            args,
-            model,
-            dataset,
-            device,
-            model_file_name,
-            args.train_pair_csv or DATA_ROOT / "ranking_pairs.csv",
-            loader("train"),
-            loader("val"),
-        )
-        state, _ = read_checkpoint(model_file_name)
+    best_epoch = train(
+        args,
+        model,
+        dataset,
+        device,
+        args.train_pair_csv or DATA_ROOT / "ranking_pairs.csv",
+        loader("train"),
+        loader("val"),
+    )
+    save_checkpoint(model_file_name, model, args, seed=seed)
     print(f"Evaluating {model_file_name}")
-    model.load_state_dict(state)
     G_test, P_test = predicting(model, loader("test"))
     cindex, rm2, mse, pearson, spearman = calculate_metrics_and_return(G_test, P_test)
     print(
@@ -665,26 +433,23 @@ def main():
 
     cliff_results = evaluate_cliff(G_test, P_test, dataset_df, eval_pair_csv, split="test")
 
-    if args.save_test_predictions:
-        test_meta = dataset_df.iloc[test_indices].copy().reset_index(drop=True)
-        pred_df = test_meta[
-            ["row_id", "compound_iso_smiles", "target_key", "uniprot", "split", "affinity"]
-        ].copy()
-        pred_df["prediction"] = P_test
-        pred_df["label"] = G_test
-        pred_df["seed"] = seed
-        pred_path = os.path.join(output_dir, f"{ckpt_name}_test_predictions.csv")
-        pred_df.to_csv(pred_path, index=False)
-        print(f"Test predictions saved to {pred_path}")
+    test_meta = dataset_df.iloc[test_indices].copy().reset_index(drop=True)
+    pred_df = test_meta[
+        ["row_id", "compound_iso_smiles", "target_key", "uniprot", "split", "affinity"]
+    ].copy()
+    pred_df["prediction"] = P_test
+    pred_df["label"] = G_test
+    pred_df["seed"] = seed
+    pred_path = os.path.join(output_dir, f"{ckpt_name}_test_predictions.csv")
+    pred_df.to_csv(pred_path, index=False)
+    print(f"Test predictions saved to {pred_path}")
 
-    suffix = "evaluation" if args.eval_only else "results"
-    results_path = os.path.join(output_dir, f"{ckpt_name}_{suffix}.txt")
+    results_path = output_dir / f"{ckpt_name}_results.txt"
     with open(results_path, "w") as f:
-        f.write(f"Experiment: {args.exp_name}\n")
+        f.write(f"Experiment: {args.run}_s{seed}\n")
         f.write(f"Seed: {seed}\n")
-        if not args.eval_only:
-            f.write(f"Best epoch: {best_epoch}\n")
-        f.write(f"LocalBranch+Gating: {args.use_local_branch}, K-hops: {args.local_k_hops}\n")
+        f.write(f"Best epoch: {best_epoch}\n")
+        f.write(f"K-hops: {args.local_k_hops}\n")
         f.write(
             f"CI: {cindex:.4f}, RM2: {rm2:.4f}, MSE: {mse:.4f}, "
             f"Pearson: {pearson:.4f}, Spearman: {spearman:.4f}\n"

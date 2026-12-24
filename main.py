@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single public entry point for MAC-DTA checks, training, and testing."""
+"""Check the repository or train and evaluate MAC-DTA."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent
+from macdta.settings import ROOT, run_dir
+
 MAIN_CONFIG = ROOT / "configs" / "mac_dta.json"
 PATH_ARGUMENTS = {"csv_path", "teacher_pred_file", "train_pair_csv", "eval_pair_csv"}
 
@@ -28,6 +29,7 @@ def verify_repository(verbose: bool = True) -> list[str]:
         "evaluate_pairs.py",
         "macdta/audited_multisites.json",
         "macdta/network.py",
+        "macdta/settings.py",
         "macdta/checkpoint.py",
         "macdta/validation.py",
         "macdta/pool.py",
@@ -72,7 +74,7 @@ def verify_repository(verbose: bool = True) -> list[str]:
             if frame.split.value_counts(dropna=False).to_dict() != expected:
                 errors.append("Unexpected Davis split counts")
             config = load_json(ROOT / "configs/mac_dta.json")
-            if "seed" not in config or "arguments" not in config:
+            if "arguments" not in config:
                 errors.append("Invalid training configuration")
             if set(frame.uniprot) != {p.stem for p in graph_dir.glob("*.pt")}:
                 errors.append("Protein graph names differ from observation accessions")
@@ -143,11 +145,7 @@ def resolve_argument(key: str, value: Any) -> Any:
 
 def build_command(
     config: dict[str, Any],
-    experiment: str,
-    seed: int,
-    mode: str,
     device: int,
-    checkpoint: Path | None,
     output_dir: Path | None,
     epochs: int | None,
     batch_size: int | None,
@@ -165,36 +163,13 @@ def build_command(
         arguments["max_train_batches"] = max_train_batches
 
     command = [sys.executable, "-u", str(ROOT / "macdta" / "main_warm_kan.py")]
-    command.extend(["--seed", str(seed), "--cuda_device", str(device)])
-    command.extend(["--exp_name", f"{experiment}_s{seed}"])
+    command.extend(["--cuda_device", str(device)])
 
     for key, raw_value in arguments.items():
-        value = resolve_argument(key, raw_value)
-        if value is None or value is False:
-            continue
-        flag = f"--{key}"
-        if value is True:
-            command.append(flag)
-        else:
-            command.extend([flag, str(value)])
+        command.extend([f"--{key}", str(resolve_argument(key, raw_value))])
 
-    for flag in config.get("flags", []):
-        command.append(flag if str(flag).startswith("--") else f"--{flag}")
-
-    if mode == "test":
-        if checkpoint is None:
-            raise ValueError("--checkpoint is required for --mode test")
-        checkpoint = checkpoint.expanduser().resolve()
-        if not checkpoint.is_file():
-            raise FileNotFoundError(f"Checkpoint not found: {checkpoint}")
-        destination = (output_dir or checkpoint.parent).expanduser().resolve()
-        command.extend(
-            ["--eval_only", "--checkpoint", str(checkpoint), "--output_dir", str(destination)]
-        )
-    else:
-        run_output = output_dir or (ROOT / "outputs" / experiment / f"seed{seed}")
-        run_output = run_output.expanduser().resolve()
-        command.extend(["--output_dir", str(run_output)])
+    run_output = output_dir or run_dir("mac_dta")
+    command.extend(["--output_dir", str(run_output.expanduser().resolve())])
 
     return command
 
@@ -207,15 +182,13 @@ def run_command(command: list[str], dry_run: bool) -> int:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Check, train, or test MAC-DTA.")
+    parser = argparse.ArgumentParser(description="Check the repository or train MAC-DTA.")
     parser.add_argument(
         "--mode",
-        choices=["check", "train", "test"],
+        choices=["check", "train"],
         default="train",
     )
-    parser.add_argument("--seed", type=int)
     parser.add_argument("--device", default="auto", help="auto, cpu, or a visible device index")
-    parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--batch-size", type=int)
@@ -236,16 +209,10 @@ def main() -> int:
         return 1 if verify_repository(verbose=True) else 0
 
     config = load_json(MAIN_CONFIG)
-    if args.checkpoint and args.mode != "test":
-        raise ValueError("--checkpoint requires --mode test")
     device = select_device(args.device)
     command = build_command(
         config=config,
-        experiment="mac_dta",
-        seed=args.seed if args.seed is not None else config["seed"],
-        mode=args.mode,
         device=device,
-        checkpoint=args.checkpoint,
         output_dir=args.output_dir,
         epochs=args.epochs,
         batch_size=args.batch_size,

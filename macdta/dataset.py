@@ -47,7 +47,7 @@ def build_native_x_from_sequence(sequence, num_nodes):
 class DTADataset(torch.utils.data.Dataset):
     """Keep observation order fixed for teacher predictions and pair indices."""
 
-    def __init__(self, path, data_root, k_hops=None):
+    def __init__(self, path, data_root, k_hops=2):
         super().__init__()
         root = Path(data_root)
         self.k_hops = k_hops
@@ -98,8 +98,7 @@ class DTADataset(torch.utils.data.Dataset):
         target_graph.native_x = build_native_x_from_sequence(seq, num_nodes)
         info = self.mutation_info.get(target)
         target_graph.mut_flag = mutation_flags(info, num_nodes)
-        if self.k_hops is not None:
-            add_local_mask(target_graph, self.k_hops, build_local_mask)
+        add_local_mask(target_graph, self.k_hops, build_local_mask)
         smiles, smiles_lengths = self.drugs[sm]
         protein, protein_lengths, positions = self.targets[seq]
         mut_flag_seq = aligned_mutation_flags(

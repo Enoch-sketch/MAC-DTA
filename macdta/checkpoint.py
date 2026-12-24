@@ -25,13 +25,9 @@ _UNUSED = (
     "p_norm.",
     "p_adaptor_wo_skip_connect.",
 )
-_MODEL_OPTIONS = (
-    "no_local_branch",
-    "no_seq_mut_inject",
-    "no_graph_mut_inject",
-    "local_k_hops",
-    "residual_gate_scale",
-)
+_MODEL_OPTIONS = ("local_k_hops", "residual_gate_scale")
+# Older full-model files stored three disabled switches. Only accept their original defaults.
+_LEGACY_DEFAULTS = ("no_local_branch", "no_seq_mut_inject", "no_graph_mut_inject")
 
 
 def migrate_state_dict(state):
@@ -65,12 +61,12 @@ def migrate_state_dict(state):
     return result
 
 
-def save_checkpoint(path, model, args):
+def save_checkpoint(path, model, args, *, seed):
     torch.save(
         dict(
             state_dict=model.state_dict(),
-            seed=args.seed,
-            exp_name=args.exp_name,
+            seed=seed,
+            exp_name=f"{args.run}_s{seed}",
             model_options={key: getattr(args, key) for key in _MODEL_OPTIONS},
         ),
         path,
@@ -80,12 +76,18 @@ def save_checkpoint(path, model, args):
 def read_checkpoint(path):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     if "state_dict" in saved:
-        if set(saved["model_options"]) != set(_MODEL_OPTIONS):
+        options = saved["model_options"]
+        if any(key in options for key in _LEGACY_DEFAULTS):
+            if any(options.get(key) is not False for key in _LEGACY_DEFAULTS):
+                raise ValueError("Expected full-model weights")
+            for key in _LEGACY_DEFAULTS:
+                del options[key]
+        if set(options) != set(_MODEL_OPTIONS):
             raise ValueError("Invalid checkpoint model options")
         return saved["state_dict"], {
             key: saved[key] for key in ("seed", "exp_name", "model_options")
         }
-    # Raw weights do not encode ablation flags or gate scale.
+    # Raw weights do not encode the gate scale.
     match = re.fullmatch(r"checkpoint_davis_seed(-?\d+)_(.+)", Path(path).stem)
     info = {"model_options": {}}
     if match:

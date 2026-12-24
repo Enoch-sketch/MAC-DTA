@@ -1,4 +1,5 @@
 """Prepare the FLT3 case window and train the ranking model."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,20 @@ import pandas as pd
 import torch
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+from macdta.settings import run_dir
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--epochs', type=int, default=180)
+parser.add_argument('--batch_size', type=int, default=32)
+parser.add_argument('--max_train_batches', type=int, default=-1)
+parser.add_argument('--num_workers', type=int, default=0)
+parser.add_argument('--cuda_device', type=int, default=0 if torch.cuda.is_available() else -1)
+runtime = parser.parse_args()
+
 base = root / 'data/davis'
 inputs = root / 'data/case_inputs'
-out = root / 'outputs/flt3/seed123'
+out = run_dir('flt3')
 d = out / 'data'
 (d / 'graphs_davis').mkdir(parents=True, exist_ok=True)
 
@@ -95,12 +107,13 @@ cliffs.to_csv(d / 'cliff_pairs.csv', index=False)
 pairs = inputs / 'FLT3_ranking_pairs.csv'
 args = [
     sys.executable, '-u', str(root / 'macdta/main_warm_kan.py'),
-    '--dataset', 'davis',
-    '--seed', '123',
-    '--epochs', '180',
+    '--run', 'flt3',
+    '--epochs', str(runtime.epochs),
     '--patience', '180',
-    '--batch_size', '32',
-    '--exp_name', 'flt3_s123',
+    '--batch_size', str(runtime.batch_size),
+    '--max_train_batches', str(runtime.max_train_batches),
+    '--num_workers', str(runtime.num_workers),
+    '--cuda_device', str(runtime.cuda_device),
     '--cliff_lambda', '1.0',
     '--cliff_margin', '0.3',
     '--cliff_batch_size', '16',
@@ -110,9 +123,7 @@ args = [
     '--residual_gate_scale', '1.0',
     '--train_pair_csv', str(pairs),
     '--eval_pair_csv', str(d / 'cliff_pairs.csv'),
-    '--save_test_predictions',
     '--output_dir', str(out),
 ]
-args.extend(['--num_workers', '0', '--cuda_device', '0' if torch.cuda.is_available() else '-1'])
-subprocess.run(args + sys.argv[1:], cwd=root, check=True,
+subprocess.run(args, cwd=root, check=True,
                env={**os.environ, 'MAC_DTA_DATA_ROOT': str(d)})

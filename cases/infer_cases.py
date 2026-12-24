@@ -18,13 +18,14 @@ from torch_geometric.loader import DataLoader
 from utils import predicting
 
 from evaluate_pairs import metrics, read_predictions
+from macdta.settings import SEED, model_stem, run_dir
 
 inputs = root / "data/case_inputs"
 out = root / "outputs/cases"
 
 
 def summarize_panel(gene, frame, ck):
-    pred = read_predictions(frame, ck.with_name(ck.stem + "_test_predictions.csv"), seed=123)
+    pred = read_predictions(frame, ck.with_name(ck.stem + "_test_predictions.csv"))
     panel = pd.read_csv(inputs / f"{gene}_pairs.csv")
     wi, mi = panel.wt_idx.to_numpy(), panel.mut_idx.to_numpy()
     wt, mt = frame.iloc[wi], frame.iloc[mi]
@@ -72,15 +73,11 @@ def infer_queries(gene, data_root, frame, ck):
     query_csv = out / f"{gene}_inputs.csv"
     panel.to_csv(query_csv, index=False)
     state, info = read_checkpoint(ck)
-    if info.get("seed", 123) != 123:
-        raise ValueError(f"Expected seed 123 for {gene} checkpoint")
+    if info.get("seed", SEED) != SEED:
+        raise ValueError(f"Expected seed {SEED} for {gene} checkpoint")
     options = info["model_options"]
-    local = not options.get("no_local_branch", False)
-    ds = DTADataset(query_csv, data_root, options.get("local_k_hops", 2) if local else None)
+    ds = DTADataset(query_csv, data_root, options.get("local_k_hops", 2))
     model = PMHGT(
-        use_local_branch=local,
-        seq_mut_inject=not options.get("no_seq_mut_inject", False),
-        graph_mut_inject=not options.get("no_graph_mut_inject", False),
         residual_gate_scale=options.get("residual_gate_scale", 1.0 if gene == "FLT3" else 0.1),
     )
     model.load_state_dict(state)
@@ -115,8 +112,8 @@ if __name__ == "__main__":
     for gene, run in [("ABL1", "mac_dta"), ("FLT3", "flt3")]:
         if args.gene and gene != args.gene:
             continue
-        folder = root / "outputs" / run / "seed123"
-        checkpoint = folder / f"checkpoint_davis_seed123_{run}_s123.pt"
+        folder = run_dir(run)
+        checkpoint = folder / f"{model_stem(run)}.pt"
         if (
             not checkpoint.is_file()
             or not checkpoint.with_name(checkpoint.stem + "_test_predictions.csv").is_file()

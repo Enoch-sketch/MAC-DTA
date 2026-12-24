@@ -5,13 +5,13 @@ import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr, spearmanr
 
+from macdta.settings import ROOT, SEED, model_stem, run_dir
 from macdta.validation import validate_pairs
 
-ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data/davis"
 
 
-def read_predictions(d, file, seed=None):
+def read_predictions(d, file):
     pred = pd.read_csv(file)
     ix = np.flatnonzero(d.split.eq("test"))
     test = d.iloc[ix].reset_index(drop=True)
@@ -22,10 +22,8 @@ def read_predictions(d, file, seed=None):
             raise ValueError(f"Prediction rows do not match {col}")
     if "row_id" in pred and not pred.row_id.equals(test.row_id):
         raise ValueError("Prediction row_id mismatch")
-    if "seed" not in pred or pred.seed.isna().any() or pred.seed.nunique() != 1:
-        raise ValueError("Expected a single prediction seed")
-    if seed is not None and not pred.seed.eq(seed).all():
-        raise ValueError(f"Prediction seed does not match {seed}")
+    if "seed" not in pred or not pred.seed.eq(SEED).all():
+        raise ValueError(f"Prediction seed does not match {SEED}")
     if not np.allclose(pred.affinity, test.affinity) or not np.isfinite(pred.prediction).all():
         raise ValueError("Invalid prediction labels or values")
     print(f"Evaluating {file} (seed {pred.seed.iloc[0]})")
@@ -52,23 +50,17 @@ def metrics(name, y, delta):
 
 
 def main():
-    from main import MAIN_CONFIG, load_json
-
     parser = argparse.ArgumentParser(description="Evaluate paired predictions from one Davis run.")
-    parser.add_argument("--seed", type=int)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--output-dir", type=Path)
     source.add_argument("--predictions", type=Path)
     args = parser.parse_args()
-    seed = args.seed
     path = args.predictions
     if path is None:
-        if seed is None:
-            seed = load_json(MAIN_CONFIG)["seed"]
-        folder = args.output_dir or ROOT / "outputs/mac_dta" / f"seed{seed}"
-        path = folder / f"checkpoint_davis_seed{seed}_mac_dta_s{seed}_test_predictions.csv"
+        folder = args.output_dir or run_dir("mac_dta")
+        path = folder / (model_stem("mac_dta") + "_test_predictions.csv")
     d = pd.read_csv(DATA / "observations.csv")
-    pred = read_predictions(d, path, seed)
+    pred = read_predictions(d, path)
     truth = d.affinity.to_numpy()
     for name in ["quantitative_test_pairs", "cliff_pairs"]:
         pairs = pd.read_csv(DATA / (name + ".csv"))
